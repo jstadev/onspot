@@ -1,4 +1,5 @@
-// `pins ship` through the real CLI: real git, a real pins server, and fake gh and proj programs on PATH.
+// `pins ship` through the real CLI: real git, a real pins server, and fake gh, proj, systemd-run and systemctl programs
+// on PATH. The fake systemd-run starts the release unit's command as systemd does; no test reaches the real systemd.
 // The module's own cases are in ship.test.js; this file proves that the CLI wires it (API shape, exit code, after shot).
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -61,6 +62,24 @@ if (args[0] !== "release" || args[2] !== "staging") process.exit(9);
 console.log("staging: v0.1.1 at 0123456789ab");
 console.log(args[1] + ": staging runs v0.1.1 (0123456789ab)");
 `;
+// Records its arguments, then starts the command after "--" detached, with only the --setenv variables (and the FAKE_*
+// plumbing of this test), in --working-directory, with its output in a log. It returns at once, as systemd-run does.
+const FAKE_SYSTEMD_RUN = `#!/usr/bin/env node
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_UNIT_LOG, JSON.stringify(args) + "\\n");
+const at = args.indexOf("--");
+const env = {};
+for (const arg of args.slice(0, at)) if (arg.startsWith("--setenv=")) { const pair = arg.slice(9); env[pair.slice(0, pair.indexOf("="))] = pair.slice(pair.indexOf("=") + 1); }
+for (const [name, value] of Object.entries(process.env)) if (name.startsWith("FAKE_")) env[name] = value;
+const cwd = args.find((arg) => arg.startsWith("--working-directory=")).split("=")[1];
+const out = fs.openSync(process.env.FAKE_UNIT_OUT, "a");
+const child = spawn(args[at + 1], args.slice(at + 2), { cwd, env, detached: true, stdio: ["ignore", out, out] });
+fs.writeFileSync(process.env.FAKE_UNIT_PID, String(child.pid));
+child.unref();
+`;
+const FAKE_SYSTEMCTL = "#!/bin/sh\necho inactive\n";
 
 async function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "pins-ship-cli-"));
@@ -94,17 +113,30 @@ async function fixture(t) {
   await git(merger, "config", "user.name", "GitHub");
   await git(merger, "config", "user.email", "gh@example.com");
   mkdirSync(fakes);
-  for (const [name, text] of [["gh", FAKE_GH], ["proj", FAKE_PROJ]]) {
+  for (const [name, text] of [["gh", FAKE_GH], ["proj", FAKE_PROJ], ["systemd-run", FAKE_SYSTEMD_RUN], ["systemctl", FAKE_SYSTEMCTL]]) {
     writeFileSync(join(fakes, name), text);
     chmodSync(join(fakes, name), 0o755);
   }
   const stateFile = join(root, "gh.json"), projLog = join(root, "proj.log");
+  const unitLog = join(root, "unit.log"), unitOut = join(root, "unit.out"), unitPid = join(root, "unit.pid");
   writeFileSync(stateFile, JSON.stringify({ prs: [] }));
   writeFileSync(projLog, "");
   const env = {
     PATH: `${fakes}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: root, PINS_PORT: String(server.address().port), PINS_AGENT: "claude",
     PINS_LOCK_DIR: join(root, "locks"), PINS_FACTS_DIR: join(root, "facts"), PLAYWRIGHT_CORE: join(root, "no-playwright.mjs"),
-    FAKE_STATE: stateFile, FAKE_MERGER: merger, FAKE_PROJ_LOG: projLog,
+    FAKE_STATE: stateFile, FAKE_MERGER: merger, FAKE_PROJ_LOG: projLog, FAKE_UNIT_LOG: unitLog, FAKE_UNIT_OUT: unitOut, FAKE_UNIT_PID: unitPid,
+  };
+  // The end of the release unit that the fake systemd-run started. A unit that is still alive at the end is stopped.
+  const unitPidNow = () => (existsSync(unitPid) ? Number(readFileSync(unitPid, "utf8")) : 0);
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  t.after(() => { const pid = unitPidNow(); if (pid && alive(pid)) process.kill(pid, "SIGKILL"); });
+  const unitEnd = async () => {
+    for (let waited = 0; waited < 60000; waited += 50) {
+      const pid = unitPidNow();
+      if (pid && !alive(pid)) return readFileSync(unitOut, "utf8");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error("the release unit did not end in 60 s");
   };
   const cli = (args) => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [bin, ...args], { env, stdio: ["ignore", "pipe", "pipe"], timeout: 60000 });
@@ -115,15 +147,15 @@ async function fixture(t) {
     child.once("close", (code) => resolve({ code, stdout, stderr }));
   });
   const pin = store.createPin({ url: "https://demo.koglabs.com/", title: "Demo", note: "Change two", targets: [{ selector: "h1", label: 'h1 "Demo"' }] });
-  return { store, pin, origin, main, wt, cli, projLog, stateFile };
+  return { store, pin, origin, main, wt, cli, projLog, stateFile, unitLog, unitEnd, lockDir: env.PINS_LOCK_DIR };
 }
 
-test("pins ship through the CLI: commit, gate, merge, release to staging, close the pin, remove the worktree", { timeout: 90000 }, async (t) => {
+test("pins ship --wait through the CLI: commit, gate, merge, release to staging, close the pin, remove the worktree", { timeout: 90000 }, async (t) => {
   const f = await fixture(t);
   const id = String(f.pin.id);
   f.store.transition(f.pin.id, "start", { agent: "claude", kind: "agent", run: "triad:1" });
   writeFileSync(join(f.wt, "app.txt"), "one\ntwo\nthree\n");
-  const result = await f.cli(["ship", id, "--dir", f.wt, "--summary", "The list has a third line", "app.txt"]);
+  const result = await f.cli(["ship", id, "--dir", f.wt, "--summary", "The list has a third line", "--wait", "app.txt"]);
   assert.equal(result.code, 0, result.stdout + result.stderr);
   const lines = result.stdout.trimEnd().split("\n");
   for (const [index, pattern] of [/^Gate passes \(\d+ s\)$/, /^Merged [0-9a-f]{7}$/, /^Live on staging v0\.1\.1$/, /^after shot failed: /, new RegExp(`^#${id} done · [0-9a-f]{7} · https://demo\\.koglabs\\.com$`)].entries()) {
@@ -141,14 +173,15 @@ test("pins ship through the CLI: commit, gate, merge, release to staging, close 
   const again = await f.cli(["ship", id, "--dir", f.main, "--summary", "x", "app.txt"]);
   assert.equal(again.code, 1);
   assert.equal(readFileSync(f.projLog, "utf8"), "release demo staging\n");
+  assert.equal(existsSync(f.unitLog), false, "--wait starts no unit");
 });
 
-test("pins ship through the CLI: a failed gate exits 1, pushes nothing and leaves the pin working; bad usage exits 2", { timeout: 90000 }, async (t) => {
+test("pins ship --wait through the CLI: a failed gate exits 1, pushes nothing and leaves the pin working; bad usage exits 2", { timeout: 90000 }, async (t) => {
   const f = await fixture(t);
   const id = String(f.pin.id);
   f.store.transition(f.pin.id, "start", { agent: "claude", kind: "agent", run: "triad:1" });
   writeFileSync(join(f.wt, "app.txt"), "one\n");
-  const failed = await f.cli(["ship", id, "--dir", f.wt, "--summary", "Shorter list", "app.txt"]);
+  const failed = await f.cli(["ship", id, "--dir", f.wt, "--summary", "Shorter list", "--wait", "app.txt"]);
   assert.equal(failed.code, 1, failed.stdout + failed.stderr);
   assert.match(failed.stdout, /^ship stopped at gate: release\.test exited 1$/m);
   assert.match(failed.stdout, /^Fix it and run the same command again\.$/m);
@@ -156,9 +189,53 @@ test("pins ship through the CLI: a failed gate exits 1, pushes nothing and leave
   assert.equal(JSON.parse(readFileSync(f.stateFile, "utf8")).prs.length, 0, "no PR");
   assert.equal(readFileSync(f.projLog, "utf8"), "", "no release");
   for (const args of [["ship"], ["ship", id], ["ship", id, "app.txt"], ["ship", id, "--dir", f.wt, "app.txt"], ["ship", id, "--dir", "wt", "--summary", "x", "app.txt"],
-    ["ship", "0", "--dir", f.wt, "--summary", "x", "app.txt"], ["ship", id, "--dir", f.wt, "--summary", "x", "--message", "x".repeat(4001), "app.txt"]]) {
+    ["ship", "0", "--dir", f.wt, "--summary", "x", "app.txt"], ["ship", id, "--dir", f.wt, "--summary", "x", "--message", "x".repeat(4001), "app.txt"],
+    ["ship", id, "--dir", f.wt, "--summary", "x", "--wait", "--wait", "app.txt"], ["ship-unit"], ["ship-unit", "0"], ["ship-unit", id, "x"]]) {
     const usage = await f.cli(args);
     assert.equal(usage.code, 2, args.join(" "));
     assert.match(usage.stderr, /pins ship <id> --dir <worktree> --summary/);
   }
+});
+
+test("pins ship through the CLI queues the release unit and returns; the unit ships the pin and closes it", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t);
+  const id = String(f.pin.id);
+  f.store.transition(f.pin.id, "start", { agent: "claude", kind: "agent", run: "triad:1" });
+  writeFileSync(join(f.wt, "app.txt"), "one\ntwo\nthree\n");
+  const queued = await f.cli(["ship", id, "--dir", f.wt, "--summary", "The list has a third line costs $5 and 100%", "app.txt"]);
+  assert.equal(queued.code, 0, queued.stdout + queued.stderr);
+  assert.equal(queued.stdout.trimEnd().split("\n").at(-1), "queued; this session can end");
+  assert.doesNotMatch(queued.stdout, /Gate passes|Merged/, "the call runs no gate and no merge");
+  const [args] = readFileSync(f.unitLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.ok(args.includes(`--unit=onspot-ship-${id}.service`) && args.includes("--collect"), args.join(" "));
+  assert.deepEqual(args.slice(args.indexOf("--") + 1), [process.execPath, bin, "ship-unit", id]);
+  assert.equal(f.store.getPin(f.pin.id).status, "working", "the pin waits for the unit");
+
+  const out = await f.unitEnd();
+  const merge = await git(f.origin, "rev-parse", "main");
+  const pin = f.store.getPin(f.pin.id);
+  assert.deepEqual([pin.status, pin.commit, pin.summary], ["done", merge, "The list has a third line costs $5 and 100%"], out);
+  assert.deepEqual(f.store.listSteps(f.pin.id).map((step) => step.body.replace(/ \(\d+ s\)$/, "").replace(/[0-9a-f]{7}$/, "<sha>").split(":")[0]),
+    [`Release queued (unit onspot-ship-${id}.service)`, "Gate passes", "Merged <sha>", "Live on staging v0.1.1", "Live check"]);
+  assert.match(out, new RegExp(`^#${id} done · [0-9a-f]{7} · https://demo\\.koglabs\\.com$`, "m"));
+  assert.equal(readFileSync(f.projLog, "utf8"), "release demo staging\n");
+  assert.equal(existsSync(f.wt), false, "the worktree is gone");
+  assert.equal(existsSync(join(f.lockDir, `ship-${id}.json`)), false, "the job file is gone");
+});
+
+test("pins ship through the CLI: a failed gate in the release unit leaves the pin working with the reason on it", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t);
+  const id = String(f.pin.id);
+  f.store.transition(f.pin.id, "start", { agent: "claude", kind: "agent", run: "triad:1" });
+  writeFileSync(join(f.wt, "app.txt"), "one\n");
+  const queued = await f.cli(["ship", id, "--dir", f.wt, "--summary", "Shorter list", "app.txt"]);
+  assert.equal(queued.code, 0, queued.stdout + queued.stderr);
+  await f.unitEnd();
+  assert.equal(f.store.getPin(f.pin.id).status, "working");
+  assert.equal(f.store.listSteps(f.pin.id).at(-1).body, "Release stopped at gate: release.test exited 1");
+  const [reply] = f.store.listReplies(f.pin.id);
+  assert.equal(reply.kind, "agent");
+  assert.match(reply.body, new RegExp(`^Release stopped at gate: release\\.test exited 1\\. The pin stays open \\(unit onspot-ship-${id}\\.service; log: journalctl -u onspot-ship-${id}\\.service\\)\\.`));
+  assert.equal(JSON.parse(readFileSync(f.stateFile, "utf8")).prs.length, 0, "no PR");
+  assert.equal(readFileSync(f.projLog, "utf8"), "", "no release");
 });

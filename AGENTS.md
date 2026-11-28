@@ -2,7 +2,7 @@
 
 This file is for agents that work on the maintainer's deployment (koglabs.com). Outside contributors: read `CONTRIBUTING.md`.
 
-OnSpot (named Kog Pins until 2026-11-14; the hub project key stays `kog-pins`) puts feedback pins on any koglabs.com page. The Chairman clicks an element in the browser extension (Chrome and Firefox), types a note and submits his pins as one batch. He sets his own keyboard shortcuts in the extension Settings (⌘K hides or shows the markers, ⌘M toggles pin mode). The server (`127.0.0.1:4750`, REST, SSE, MCP, `node:sqlite`) stores them. The runner starts one Claude session per pin in Triad at once (Opus 5.5 high; a model named in the note wins). The session does exactly what the note says, also sessions, threads and lanes, posts progress steps and before/after shots, and resolves the pin with the commit; the marker on the page turns green. The queue is the Pins tab in Triad (https://ai.koglabs.com/agents?tab=pins). The input is pins and replies. The output is fix runs, pin status, steps, shots and a log per pin.
+OnSpot (named Kog Pins until 2026-11-14; the hub project key stays `kog-pins`) puts feedback pins on any koglabs.com page. The Chairman clicks an element in the browser extension (Chrome and Firefox), types a note and submits his pins as one batch. He sets his own keyboard shortcuts in the extension Settings (⌘K hides or shows the markers, ⌘M toggles pin mode). The server (`127.0.0.1:4750`, REST, SSE, MCP, `node:sqlite`) stores them. The runner starts one Claude session per pin in Triad at once (Opus 5.5 high; a model named in the note wins). The session does exactly what the note says, also sessions, threads and lanes, posts progress steps and before/after shots, and resolves the pin with the commit. In a project with a staging manifest the session runs `pins ship` once: the call queues the gate, the merge and the staging release in the unit `onspot-ship-<id>.service`, prints `queued; this session can end`, and the session ends. The unit closes the pin, or writes on the pin why not and leaves it open. `pins ship --wait` blocks, for a human; the marker on the page turns green. The queue is the Pins tab in Triad (https://ai.koglabs.com/agents?tab=pins). The input is pins and replies. The output is fix runs, pin status, steps, shots and a log per pin.
 
 ## Read first
 
@@ -20,7 +20,7 @@ Node 22 (`/opt/studio/bin/node`; `node:sqlite` needs 22.13 or later). The server
 export PATH=/opt/studio/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 unset NODE_ENV   # with NODE_ENV=production npm skips esbuild
 npm --prefix extension ci && npm --prefix extension run build   # release.build (writes extension/dist and the two ZIPs)
-npm test                                                        # release.test: server 176, runner 150, extension 91, e2e helpers 12
+npm test                                                        # release.test: server 187, runner 154, extension 91, e2e helpers 12
 npm run harness                                                 # extension UI harness: 60 groups in Chromium, 60 in Firefox
 node deploy/caddy.check.mjs                                     # the proxy rules with a real Caddy
 ```

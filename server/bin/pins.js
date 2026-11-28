@@ -2,10 +2,11 @@
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { clearFacts, judge, loadFacts, saveFacts, verdictIntent } from "../src/facts.js";
 import { formatDetail, formatLine, formatList } from "../src/format.js";
 import { ID_RE } from "../src/id.js";
-import { ship } from "../src/ship.js";
+import { ship, shipUnit } from "../src/ship.js";
 import { IMAGE_EXT, SHOT_KINDS, SHOT_MAX, shotType } from "../src/shots.js";
 import { snapPin } from "../src/snap.js";
 
@@ -24,7 +25,7 @@ const usage = `Usage:
   pins snap <id> before|after [--url U] [--selector S] [--pad 40]
   pins check <id> --url U [--selector S] [--pad 40]
   pins images <id> [--dir D]
-  pins ship <id> --dir <worktree> --summary "..." [--message "..."] <path> [<path> ...]
+  pins ship <id> --dir <worktree> --summary "..." [--message "..."] [--wait] <path> [<path> ...]
   pins --help`;
 
 class UsageError extends Error {}
@@ -43,8 +44,10 @@ const commands = {
   images: { count: 1, flags: ["dir"] },
   snap: { count: 2, flags: ["url", "selector", "pad"] },
   check: { count: 1, flags: ["url", "selector", "pad"], required: ["url"] },
-  // The pin id, then 1 to 50 changed files.
-  ship: { range: [2, 51], flags: ["dir", "summary", "message"], required: ["dir", "summary"] },
+  // The pin id, then 1 to 50 changed files. Without --wait it queues the release unit and returns.
+  ship: { range: [2, 51], flags: ["dir", "summary", "message", "wait"], required: ["dir", "summary"] },
+  // What the release unit runs (docs/protocol.md, `pins ship`). Not in the usage: sessions run `pins ship`.
+  "ship-unit": { count: 1, flags: [] },
 };
 const TEXT_MAX = { reply: 4000, ask: 4000, progress: 200 };
 
@@ -62,7 +65,7 @@ function parse(argv) {
     if (!literal && arg.startsWith("--")) {
       const key = arg.slice(2);
       if (!spec.flags.includes(key) || Object.hasOwn(options, key)) throw new UsageError(`unknown or repeated option ${arg}`);
-      if (key === "json") options.json = true;
+      if (key === "json" || key === "wait") options[key] = true;
       else {
         const value = args[++i];
         // A value may start with "--" (a CSS variable in a summary). The name of an option here means that the value is missing.
@@ -238,19 +241,22 @@ async function main() {
     console.log(files.length ? files.join("\n") : `#${id} has no images`);
     return;
   }
-  if (command === "ship") {
+  if (command === "ship" || command === "ship-unit") {
     // The "after" shot of the live page, its facts and the verdict, as `pins snap <id> after` gives them.
     const snapAfter = async (pin) => {
       const shot = await snapPin(pin, {});
       await upload(id, "after", shot.bytes);
       saveFacts(id, "after", shot.facts);
       const verdict = judge(verdictIntent(pin), loadFacts(id, "before"), shot.facts);
-      return { ok: verdict.ok, text: `#${id} after: ${shot.text} · ${verdict.text}` };
+      return { ok: verdict.ok, text: `#${id} after: ${shot.text} · ${verdict.text}`, check: verdict.text };
     };
-    process.exitCode = await ship(
-      { id, dir: options.dir, summary: options.summary, message: options.message, paths: positional.slice(1) },
-      { api: { get: (path) => request(path), post: (path, payload) => request(path, payload) }, snapAfter, out: console.log },
-    );
+    const deps = { api: { get: (path) => request(path), post: (path, payload) => request(path, payload) }, snapAfter, out: console.log };
+    if (command === "ship-unit") process.exitCode = await shipUnit(id, deps);
+    else {
+      // The default hands the gate and the release to the release unit, so the session can end. --wait blocks.
+      const queue = options.wait ? null : { node: process.execPath, cli: fileURLToPath(import.meta.url) };
+      process.exitCode = await ship({ id, dir: options.dir, summary: options.summary, message: options.message, paths: positional.slice(1) }, { ...deps, queue });
+    }
     return;
   }
   if (command === "snap" || command === "check") {

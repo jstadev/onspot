@@ -9,6 +9,7 @@ import { buildPrompt } from "./prompt.js";
 import { buildBrief } from "./brief.js";
 import { openBudget } from "./budget.js";
 import { systemShot } from "./shots.js";
+import { systemRelease } from "./release.js";
 
 const config = readConfig();
 const pinsCli = fileURLToPath(new URL("../../server/bin/pins.js", import.meta.url));
@@ -21,6 +22,7 @@ const runner = createRunner({
   buildPrompt,
   brief: (input) => buildBrief(input, { log: console.log }),
   shoot: systemShot({ port: config.port, pinsCli }),
+  releasing: systemRelease(),
   config: { ...config, budget: openBudget(process.env.PINS_RUNNER_BUDGET_FILE || "/var/lib/onspot-runner/budget.json") },
 });
 

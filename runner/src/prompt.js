@@ -38,6 +38,10 @@ const SESSION_DONE = "   A pin that started a session is done when that session 
 const LEAN = "This session starts lean: it has no skill list, no MCP tools and no Agent tool. Shell, file and search tools work. If the work needs the design kit, read /root/.claude/skills/design-kit/SKILL.md first.";
 const CARD = "The project card holds the folder and the gate. Read the project memory (state.md) only when the card and the hints do not answer your question. Follow the project rules for customer text.";
 const AFTER = "after the live deploy; its second line says if the element changed as the pin asks.";
+// `pins ship` queues the release in its own unit and returns: the session ends then and waits for nothing.
+const UNIT = "the release unit runs the gate of the card one time, pushes, merges the PR, releases to staging, takes the \"after\" shot, checks the pinned element, closes the pin and removes the worktree. Do not run the tests, git push, gh or proj yourself.";
+const QUEUED = '   When it prints "queued; this session can end", end the session at once. Do not wait for the release, do not watch the unit or the live page and do not run ship again: the unit writes its result on the pin.\n   If it stops before that line, fix what it names and run the same command again.';
+const QUEUED_END = 'or its release is queued (the ship command printed "queued; this session can end")';
 
 // One line: whitespace and control characters become one space. The prompt is one program
 // argument, and a NUL in it would stop the start of the session.
@@ -106,15 +110,15 @@ export function buildPrompt({ pin, project, choice, replies = [], history = [], 
       ? `4. Start at the source hints. Check that the hinted lines are the pinned element (they must agree with the page data), then make the smallest correct change. If no hint fits, find the code with rg from the classes, attributes and text in the page data. \`${PINS} show ${id}\` prints the whole pin; use it only for a long thread.`
       : `4. Find the code with rg from the classes, attributes and text in the page data. Read only what you need. Make the smallest correct change. \`${PINS} show ${id}\` prints the whole pin; use it only for a long thread.`,
     ship
-      ? `5. Progress: ${PINS} progress ${id} "<step>". Send 2 to 4 steps of at most 120 characters, in English: plan, code found, change made. The ship command posts the steps for the gate, the merge and the release.`
+      ? `5. Progress: ${PINS} progress ${id} "<step>". Send 2 to 4 steps of at most 120 characters, in English: plan, code found, change made. The release unit posts the steps for the gate, the merge and the release.`
       : `5. Progress: ${PINS} progress ${id} "<step>". Send 3 to 8 steps of at most 120 characters, in English: plan, code found, change made, tests pass, deploying, live check.`,
     `${shots}${check}`,
     `7. ${ASK} ${PINS} ask ${id} "<one short question>". Never ask about scope.`,
     ...(ship ? [
       `8. Ship with one command when the change is ready: ${PINS} ship ${id} --dir /srv/work/<repo>-pin${id} --summary "<what he now sees, one line, English>" <changed file> [<changed file> ...]`,
-      "   It commits these files, runs the gate of the card one time, pushes, merges the PR, releases to staging, takes the \"after\" shot, checks the pinned element, closes the pin and removes the worktree. Give the call a timeout of 10 minutes. Do not run the tests, git push, gh or proj yourself. Its output is the live check: when it ends with the done line of the pin, do not load the live page again.",
-      `   If it stops, fix what it names and run the same command again. Exit code 3: a lane is busy, run it again. Exit code 4: the change is live but the element did not change as the pin asks; look at the live page, then fix the change and ship again, or close with ${PINS} done ${id} ${DONE}.`,
-      `9. Close: the ship command closes the pin. If the note needs no code change: ${PINS} dismiss ${id} --reason "<why>". If the ship command cannot run and you ship by hand: ${PINS} done ${id} ${DONE}.`,
+      `   It commits these files, queues the release in its own unit and returns in about a minute. Then ${UNIT}`,
+      QUEUED,
+      `9. Close: the release unit closes the pin. If the note needs no code change: ${PINS} dismiss ${id} --reason "<why>". If the ship command cannot run and you ship by hand: ${PINS} done ${id} ${DONE}.`,
     ] : [
       `8. ${SHIP}`,
       `9. Close: ${PINS} done ${id} ${DONE}`,
@@ -122,8 +126,10 @@ export function buildPrompt({ pin, project, choice, replies = [], history = [], 
     ]),
     SESSION_DONE,
     "",
-    `Hard end state: when you stop, pin #${id} is not "working". It is done (with its commit), waiting (you asked) or dismissed.`,
-    "Report at the end, one line: result, commit, live check.",
+    ship
+      ? `Hard end state: when you stop, pin #${id} is done (with its commit), waiting (you asked) or dismissed, ${QUEUED_END}.`
+      : `Hard end state: when you stop, pin #${id} is not "working". It is done (with its commit), waiting (you asked) or dismissed.`,
+    `Report at the end, one line: result, commit, ${ship ? "and the live check or the release unit" : "live check"}.`,
   ]);
 }
 
@@ -175,15 +181,17 @@ export function buildRevertPrompt({ pin, project, choice, replies = [], brief = 
     `6. Ask only when a commit cannot be found or the undo would remove other work: ${PINS} ask ${id} "<one short question>".`,
     ...(ship ? [
       `7. Ship with one command: ${PINS} ship ${id} --dir ${worktree} --message "Revert pin #${id}: <short what>" ${summary} <every changed file, also deleted ones>`,
-      "   git status --short lists the files. The command commits them, runs the gate one time, pushes, merges the PR, releases to staging, takes the \"after\" shot, checks the element, closes the pin and removes the worktree. Give the call a timeout of 10 minutes. Do not run the tests, git push, gh or proj yourself.",
-      `   If it stops, fix what it names and run the same command again. Exit code 3: a lane is busy, run it again. Exit code 4: the old version is live but the element did not change back; look at the live page, then fix it and ship again, or close with ${PINS} done ${id} ${DONE}.`,
+      `   git status --short lists the files. The command commits them, queues the release in its own unit and returns in about a minute. Then ${UNIT}`,
+      QUEUED,
     ] : [
       `7. ${SHIP} Then close: ${PINS} done ${id} ${DONE}`,
     ]),
     `8. Never dismiss this pin. If the old version is live already, close it with ${PINS} done ${id} ${summary} and no commit.`,
     "",
-    `Hard end state: when you stop, pin #${id} is not "working". It is done (with the commit of the undo) or waiting (you asked).`,
-    "Report at the end, one line: result, commit, live check.",
+    ship
+      ? `Hard end state: when you stop, pin #${id} is done (with the commit of the undo) or waiting (you asked), ${QUEUED_END}.`
+      : `Hard end state: when you stop, pin #${id} is not "working". It is done (with the commit of the undo) or waiting (you asked).`,
+    `Report at the end, one line: result, commit, ${ship ? "and the live check or the release unit" : "live check"}.`,
   ]);
 }
 

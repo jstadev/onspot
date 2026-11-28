@@ -37,7 +37,7 @@ Each closed pin keeps the commits of its fixes. **Go back** in the pin card star
 | Extension | `extension/` | MV3 extension for Chrome and Firefox. The content script draws the picker, the note popup, the markers and the cards. The background script does all network and reads the live stream. |
 | Proxy | `deploy/onspot.caddy` | The only way in for a browser. It checks the hub SSO (admin) and the `Origin`, removes `X-Pins-Agent` and `Origin`, and never serves `/mcp`. |
 | Server | `server/src/` | REST, live events (SSE) and MCP on `127.0.0.1`. Pins, replies, steps and settings in SQLite (`node:sqlite`). Shots as files. No npm dependencies. |
-| CLI and MCP | `server/bin/pins.js`, `server/src/mcp.js` | How a local agent reads the queue, takes a pin, posts progress and shots, and closes the pin. `pins ship` does the whole ship path in one call. |
+| CLI and MCP | `server/bin/pins.js`, `server/src/mcp.js` | How a local agent reads the queue, takes a pin, posts progress and shots, and closes the pin. `pins ship` commits and queues the gate, the merge and the staging release in a systemd unit that closes the pin (`--wait` runs it in the call). |
 | Runner | `runner/` | Watches the queue. For each new pin it picks the model, builds a brief (project card and source hints), starts a session through Triad and takes the "before" shot. It never edits code, writes git state or deploys. |
 | Agent session | not in this repo | A Claude CLI session that Triad starts with the runner's prompt. It does the work with the `pins` CLI. |
 | Queue UI | not in this repo | The Pins tab of the Triad console. It calls `/pins/api/*` through the proxy. |
@@ -49,7 +49,7 @@ A pin has one of five states: `queued`, `working`, `waiting` (an agent asked a q
 - Node.js 22.13 or later (`node:sqlite`). The server and the runner have no npm dependencies.
 - For the extension build: `npm` (one dev dependency, `esbuild`) and the `zip` command.
 - For `pins snap` and `pins check`: `playwright-core` with a Chromium build. Set `PLAYWRIGHT_CORE` to its `index.mjs`.
-- For `pins ship`: `git`, the GitHub CLI `gh`, and a release command named `proj` (see "Status and limits").
+- For `pins ship`: `git`, the GitHub CLI `gh`, a release command named `proj` (see "Status and limits"), and `systemd-run` and `systemctl` (the release unit).
 - For the runner: a Triad service on loopback, `systemd-run` (the "before" shot), `grep` and `git` (the brief).
 - For browsers: a reverse proxy that does what `deploy/onspot.caddy` does. The server refuses every request that carries an `Origin` header, so a browser cannot use it without the proxy.
 
@@ -119,7 +119,7 @@ Every environment variable that the code reads. `.env.example` holds the same na
 | `PINS_PORT` | CLI, runner, e2e | `4750` | Port of the server on `127.0.0.1`. |
 | `PINS_AGENT` | CLI | `agent` | The agent name that the CLI sends (`X-Pins-Agent`). |
 | `PINS_FACTS_DIR` | CLI, runner | `/var/lib/onspot-runner/facts` | Where `pins snap` and `pins check` keep what they measured. The runner passes it to the "before" shot. Use the same value for the runner and for every shell that runs `pins`. |
-| `PINS_LOCK_DIR` | CLI (`pins ship`) | `/run/lock/onspot` | Lock files of the test lane and the release lane, and the "gate passed" markers. |
+| `PINS_LOCK_DIR` | CLI (`pins ship`) | `/run/lock/onspot` | Lock files of the test lane and the release lane, the "gate passed" markers, and the job files of the release units (`ship-<id>.json`). |
 | `PLAYWRIGHT_CORE` | CLI (`pins snap`, `pins check`), harness, e2e | `/srv/design-kit/node_modules/playwright-core/index.mjs` | Path of the `playwright-core` entry file. |
 | `PINS_RUNNER_DISABLED` | runner | off | `1` stops new runs. Only `0` and `1` are valid. |
 | `PINS_PROJECTS_DIR` | runner | `<home>/.claude/memory-store/projects` | Folder with one `<name>/project.json` per project. The runner maps a host to a project folder with it. |
@@ -175,7 +175,7 @@ To report a problem, read [`SECURITY.md`](SECURITY.md).
 
 ```sh
 npm --prefix extension ci    # one time: the extension tests run the build
-npm test                     # server 176, runner 150, extension 91, e2e helpers 12 tests
+npm test                     # server 187, runner 154, extension 91, e2e helpers 12 tests
 node deploy/caddy.check.mjs  # the proxy rules against a real Caddy (needs the caddy binary)
 npm run harness              # the extension UI: 60 groups in Chromium and 60 in Firefox
 ```

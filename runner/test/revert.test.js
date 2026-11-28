@@ -88,11 +88,15 @@ test("buildRevertPrompt: the version he keeps, the ship command or the manual sh
   assert.ok(shipped.includes("Note: Smaller title"));
   assert.ok(!shipped.includes("Earlier runs:"), "the fix runs are not runs of this go back");
   assert.ok(shipped.includes("8. Never dismiss this pin."));
+  assert.ok(shipped.includes('   When it prints "queued; this session can end", end the session at once.'));
+  assert.ok(shipped.includes('Hard end state: when you stop, pin #9 is done (with the commit of the undo) or waiting (you asked), or its release is queued (the ship command printed "queued; this session can end").'));
+  for (const absent of ["Exit code 3", "run it again", "timeout of 10 minutes"]) assert.ok(!shipped.includes(absent), absent);
   const manual = buildRevertPrompt({ pin: { ...pin, revert: { commits: [B, A] } }, project, choice });
   assert.ok(manual.includes("He goes back to the page before this pin.\n"));
   assert.ok(manual.includes("7. Ship: build and tests pass, commit (explicit paths), push, merge, deploy the way this project deploys, then check the live page. Then close: PINS_AGENT=claude pins done 9"));
   assert.ok(manual.includes("PINS_AGENT=claude pins snap 9 before` before the undo"));
   assert.ok(!manual.includes("pins ship"));
+  assert.ok(manual.includes('Hard end state: when you stop, pin #9 is not "working". It is done (with the commit of the undo) or waiting (you asked).'));
   assert.ok(manual.includes("How to work:\n1. Read the project memory first"), "no card: the memory");
   assert.ok(!/\u0000/.test(manual));
 });

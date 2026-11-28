@@ -45,8 +45,9 @@ const runsOf = (pin) => (pin.revert ? { ...pin, attempts: Math.max(0, Number(pin
 
 /** clock supplies now(), setTimeout(fn, ms), clearTimeout(id). start/stop are async.
  *  brief({ pin, project, earlier }) builds the pin brief; shoot(pinId) takes the "before" shot.
- *  Both are optional; a config switch set to false turns each off. */
-export function createRunner({ fetch, clock, triad, resolveProject, buildPrompt, brief, shoot, config = {} }) {
+ *  Both are optional; a config switch set to false turns each off. releasing(pinId) resolves true while the release
+ *  unit of the pin runs (runner/src/release.js); without it no pin has one. */
+export function createRunner({ fetch, clock, triad, resolveProject, buildPrompt, brief, shoot, releasing = async () => false, config = {} }) {
   const options = { ...readConfig({}), ...config };
   // Validate injected configuration too; no alternate path bypasses the limits.
   readConfig({ PINS_PORT: options.port, MAX_RUNS: options.maxRuns,
@@ -196,9 +197,11 @@ export function createRunner({ fetch, clock, triad, resolveProject, buildPrompt,
   }
 
   function limit(key) {
+    // A run whose session ended holds no slot, also while its pins wait for a release unit.
+    const live = [...runs.values()].filter((run) => !run.end);
     if (options.maxRunsPerDay && dailyCount() >= options.maxRunsPerDay) return "daily";
-    if (options.maxRunsPerProject && [...runs.values()].filter((run) => run.key === key).length >= options.maxRunsPerProject) return "project";
-    if (options.maxRuns && runs.size >= options.maxRuns) return "concurrent";
+    if (options.maxRunsPerProject && live.filter((run) => run.key === key).length >= options.maxRunsPerProject) return "project";
+    if (options.maxRuns && live.length >= options.maxRuns) return "concurrent";
     return null;
   }
 
@@ -483,8 +486,7 @@ export function createRunner({ fetch, clock, triad, resolveProject, buildPrompt,
       const ended = `The run ended without a result (${status}, exit ${exitCode ?? "null"}): ${String(lastLine ?? "").slice(0, 300)}.`;
       for (const id of [...run.pins.keys()]) {
         try {
-          await settle(run, id, ended);
-          run.pins.delete(id);
+          if (await settle(run, id, ended) !== false) run.pins.delete(id);
         } catch (error) {
           // A failed ask (including a missing route) is retried on the next watch.
           log(`run cleanup failed triad:${run.id} pin=${id} ${errorCode(error)}`);
@@ -498,7 +500,8 @@ export function createRunner({ fetch, clock, triad, resolveProject, buildPrompt,
     } catch (error) { log(`run watch failed triad:${run.id} ${errorCode(error)}`); }
   }
 
-  // What an ended run owes one pin. It throws when the Pins server fails; the next watch tries again.
+  // What an ended run owes one pin. It throws when the Pins server fails; the next watch tries again. False: the pin
+  // waits for its release unit, and the next watch looks again.
   async function settle(run, id, ended) {
     let pin;
     try { ({ pin } = await api(`/api/pins/${id}`)); }
@@ -518,6 +521,14 @@ export function createRunner({ fetch, clock, triad, resolveProject, buildPrompt,
     // pin that is back in the queue for any other reason (its claim never worked, or its own
     // session reopened it) gets the question: a new run for it could repeat without end.
     if (!back && !(pin.status === "working" && pin.run === `triad:${run.id}`)) return;
+    // The session queued the release (`pins ship`) and ended. The release unit closes the pin, or writes on it why not;
+    // a retry now would put a second session on the pin. When the unit is gone, the rules below apply.
+    if (pin.status === "working" && await releasing(id)) {
+      run.releasing ??= new Set();
+      if (!run.releasing.has(id)) log(`release unit runs pin=${id}`);
+      run.releasing.add(id);
+      return false;
+    }
     try {
       if (run.end !== GONE && enabled && !options.disabled && pin.status === "working" && Number(runsOf(pin).attempts) < MAX_ATTEMPTS) {
         // One more run, one effort step higher. It starts at once. With auto-fix off nothing
