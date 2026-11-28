@@ -644,3 +644,57 @@ test("each PINS_RUNNER_* switch set to 0 turns its part off, also with the funct
     for (const value of ["", "true", "2", "off", " 1", "00"]) assert.throws(() => readConfig({ [name]: value }), new RegExp(`Invalid ${name}`), `${name}=${JSON.stringify(value)}`);
   }
 });
+
+// `pins ship` queues the release in the unit onspot-ship-<id> and the session ends (docs/protocol.md, item 10).
+test("a pin whose session queued its release waits for the release unit: no retry, no question, no slot; the unit closes it", async (t) => {
+  const units = new Set();
+  const h = harness(t, { config: { maxRuns: 1 }, releasing: async (id) => units.has(id) });
+  await h.start();
+  h.add(1); await h.settle();
+  units.add(1);
+  h.tasks.set("101", { status: "done", exitCode: 0, lastLine: "queued; this session can end" });
+  await h.clock.tick(15_000);
+  await h.clock.tick(60_000);
+  const writes = () => h.requests.filter((request) => /\/api\/pins\/1\/(replies|reopen|ask)$/.test(request.path));
+  assert.deepEqual(writes(), [], "the unit has the pin");
+  assert.equal(h.logs.filter((line) => line === "release unit runs pin=1").length, 1);
+  // A run whose session ended holds no slot of MAX_RUNS.
+  h.add(2); await h.settle();
+  assert.equal(h.delegates.length, 2);
+  // The unit closes the pin and ends.
+  h.pins.get(1).status = "done";
+  units.delete(1);
+  await h.clock.tick(15_000);
+  assert.deepEqual(writes(), []);
+  assert.equal(h.runner.sizes().runs, 1, "only the run of pin 2 is left");
+});
+
+test("a release unit that ended and left its pin working: the runner retries the pin once, as for any run without a result", async (t) => {
+  const units = new Set([1]);
+  const h = harness(t, { releasing: async (id) => units.has(id) });
+  await h.start();
+  h.add(1); await h.settle();
+  h.tasks.set("101", { status: "done", exitCode: 0, lastLine: "queued; this session can end" });
+  await h.clock.tick(15_000);
+  assert.equal(h.pins.get(1).status, "working");
+  units.delete(1);
+  await h.clock.tick(15_000);
+  await h.settle();
+  const replies = h.requests.filter((request) => request.path === "/api/pins/1/replies");
+  assert.deepEqual(replies.map((request) => request.body.body), ["The run ended without a result (done, exit 0): queued; this session can end. Trying again at effort xhigh."]);
+  assert.equal(h.delegates.length, 2, "the retry starts at once");
+});
+
+test("a failed look at the release unit writes nothing on the pin and is tried again on the next watch", async (t) => {
+  let broken = true;
+  const h = harness(t, { releasing: async () => { if (broken) throw new Error("systemctl failed"); return false; } });
+  await h.start();
+  h.add(1); await h.settle();
+  h.tasks.set("101", { status: "done", exitCode: 0, lastLine: "queued; this session can end" });
+  await h.clock.tick(15_000);
+  assert.ok(h.logs.includes("run cleanup failed triad:101 pin=1 unavailable"), h.logs.join("\n"));
+  assert.equal(h.requests.filter((request) => /\/api\/pins\/1\/(replies|reopen|ask)$/.test(request.path)).length, 0);
+  broken = false;
+  await h.clock.tick(15_000);
+  assert.equal(h.requests.filter((request) => request.path === "/api/pins/1/reopen").length, 1);
+});

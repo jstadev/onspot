@@ -1,7 +1,9 @@
-// `pins ship`: commit, gate, push, merge, release to staging, check and close one pin in one blocking call.
-// Every step is safe to run again. The gate and the release run in one lane per project (a lock file).
+// `pins ship`: commit, gate, push, merge, release to staging, check and close one pin. By default the session's call
+// commits and queues the rest in the release unit onspot-ship-<id> (`pins ship-unit`), so the session can end; `--wait`
+// runs it all in one blocking call. Every step is safe to run again. The gate and the release run in one lane per
+// project (a lock file).
 import { spawn } from "node:child_process";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ID_RE } from "./id.js";
 
@@ -21,7 +23,20 @@ const STALE_MS = 30 * 60 * 1000;
 const ORPHAN_MS = 60 * 1000;
 // A release tries this long to get into the guard.
 const RELEASE_WAIT_MS = 5000;
-const RELEASE_MS = 480000;
+// A project's full gate can take longer than 8 minutes (headerX: about 2,600 tests, 8 to 14 minutes on a busy host). At
+// 480 s every pin of such a project stopped in its gate with no failed test (2026-11-12 to 2026-11-21). 30 minutes
+// still ends a hung step.
+const GATE_MS = 30 * 60_000;
+const RELEASE_MS = 30 * 60_000;
+// The release unit waits this long for each lane. A call with --wait waits 4 minutes and then exits 3.
+export const UNIT_WAIT_MS = 60 * 60_000;
+// systemd stops the unit after this time: two lane waits, the two gate steps, the release and a margin.
+export const UNIT_MAX_S = 4 * 3600;
+// A lane holder touches its lock file this often, so a step that runs longer than 30 minutes keeps its lane.
+const REFRESH_MS = 60_000;
+export const QUEUED = "queued; this session can end";
+export const unitName = (id) => `onspot-ship-${id}.service`;
+const RUNNING = new Set(["active", "activating", "deactivating", "reloading"]);
 const NO_MANIFEST = "this project has no staging manifest: ship by hand";
 
 class Busy extends Error {
@@ -221,20 +236,24 @@ export async function takeLane(file, body, { waitMs, sleep, onWait = () => {} })
 
 /**
  * @param {{ id: string, dir: string, summary: string, message?: string, paths: string[] }} input
- * @param {{ api: { get(path), post(path, body) }, snapAfter: (pin) => Promise<{ ok: boolean|null, text: string }>,
- *           out: (line: string) => void, exec?, lockDir?, waitMs?, gateMs?, sleep? }} deps
- * @returns {Promise<number>} 0 shipped and closed; 1 a step failed; 3 a lane is busy, run again; 4 live, but the element check failed
+ * @param {{ api: { get(path), post(path, body) }, snapAfter: (pin) => Promise<{ ok: boolean|null, text: string, check?: string }>,
+ *           out: (line: string) => void, exec?, lockDir?, waitMs?, gateMs?, sleep?, refreshMs?,
+ *           queue?: { node: string, cli: string }, unit?: boolean }} deps
+ * queue: commit, then hand the rest to the release unit and return. unit: this process is the release unit; it writes
+ * every stop on the pin and leaves the pin open.
+ * @returns {Promise<number>} 0 shipped and closed, or queued; 1 a step failed; 3 a lane is busy, run again; 4 live, but the element check failed
  */
 export async function ship(input, deps) {
-  const { api, snapAfter, out } = deps;
+  const { api, snapAfter, out, queue } = deps;
   const exec = deps.exec ?? run;
   const lockDir = deps.lockDir ?? (process.env.PINS_LOCK_DIR || "/run/lock/onspot");
   const waitMs = deps.waitMs ?? 240000;
-  const gateMs = deps.gateMs ?? 480000;
+  const gateMs = deps.gateMs ?? GATE_MS;
+  const refreshMs = deps.refreshMs ?? REFRESH_MS;
   const sleep = deps.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
   const id = String(input?.id ?? "");
   let step = "validate";
-  let root, branch;
+  let root, branch, holder;
 
   const git = async (args, { repo = root, check = true } = {}) => {
     const result = await exec("git", ["-C", repo, ...args], { cwd: "/tmp", env: GIT_ENV, timeoutMs: 120000 });
@@ -242,17 +261,36 @@ export async function ship(input, deps) {
   };
   const gh = async (args) => need(await exec("gh", args, { cwd: "/tmp", timeoutMs: 120000 }), `gh ${args[0]} ${args[1]}`);
   const head = async () => (await git(["rev-parse", "HEAD"])).stdout.trim();
+  const note = async (text) => {
+    try { await api.post(`/pins/${id}/progress`, { text: text.slice(0, 120) }); } catch {}
+  };
   const progress = async (text) => {
     out(text);
-    try { await api.post(`/pins/${id}/progress`, { text: text.slice(0, 120) }); } catch {}
+    await note(text);
+  };
+  // The release unit writes each stop on the pin: a step, then a reply with the reason, the end of the output and the
+  // log. The pin stays open; the runner then retries it or asks the Chairman (docs/protocol.md, runner item 10).
+  const report = async (text, lines = []) => {
+    if (!deps.unit) return;
+    const unit = unitName(id);
+    await note(text);
+    const body = [`${text}. The pin stays open (unit ${unit}; log: journalctl -u ${unit}).`, ...lines].join("\n");
+    try { await api.post(`/pins/${id}/replies`, { body: body.length > 4000 ? `${body.slice(0, 3999)}…` : body }); }
+    catch (error) { out(`Note: the stop is not on the pin: ${redact(firstLine(error.message))}`); }
   };
 
   // One lane per project: the lock is released in finally and on SIGINT or SIGTERM.
   async function inLane(name, lane, work) {
+    const file = join(lockDir, `${name}.lock`);
     const body = JSON.stringify({ pid: process.pid, pin: Number(id), at: new Date().toISOString() });
-    const drop = await takeLane(join(lockDir, `${name}.lock`), body, {
-      waitMs, sleep, onWait: (pin) => out(`Waiting for the ${lane} lane (pin #${pin} holds it)`),
+    const drop = await takeLane(file, body, {
+      waitMs, sleep, onWait: (pin) => { holder = pin; out(`Waiting for the ${lane} lane (pin #${pin} holds it)`); },
     });
+    // A lock older than 30 minutes counts as stale, and a gate or a release may run longer: the holder keeps it fresh.
+    const fresh = setInterval(() => {
+      try { if (readFileSync(file, "utf8") === body) utimesSync(file, new Date(), new Date()); } catch {}
+    }, refreshMs);
+    fresh.unref();
     const onSignal = (signal) => {
       drop();
       for (const child of running) killGroup(child);
@@ -263,6 +301,7 @@ export async function ship(input, deps) {
     try {
       return await work();
     } finally {
+      clearInterval(fresh);
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);
       drop();
@@ -309,6 +348,17 @@ export async function ship(input, deps) {
     const domain = manifest.channels.staging.domains[0];
     out(`Project ${key} (${repo}), staging ${domain}`);
 
+    // One release unit per pin. While it runs it has the pin and its branch: this call changes nothing.
+    if (queue) {
+      step = "queue";
+      const state = await exec("systemctl", ["show", "--property=ActiveState", "--value", unitName(id)], { cwd: "/tmp", timeoutMs: 30000 });
+      if (state.code === 0 && RUNNING.has(state.stdout.trim())) {
+        out(`The release of pin #${id} is queued already (unit ${unitName(id)}). Its result comes on the pin.`);
+        out(QUEUED);
+        return 0;
+      }
+    }
+
     // 4. Commit only the listed paths; other staged or changed files stop the ship.
     step = "commit";
     // A deletion that is staged already (git revert, git rm) is in no worktree and no index: git add refuses its path.
@@ -346,7 +396,19 @@ export async function ship(input, deps) {
         commit = await head();
       }
       out(based ? "Base is origin/main" : `Rebased on origin/main: ${commit.slice(0, 7)}`);
+    }
 
+    // Queue: the release unit runs the gate, the merge, the release, the check and the close. The session can end.
+    if (queue) {
+      step = "queue";
+      await startUnit({ id, input: { dir: input.dir, summary, message: input.message, paths }, exec, lockDir, queue });
+      await note(`Release queued (unit ${unitName(id)})`);
+      out(`Queued in unit ${unitName(id)}: gate, merge, release to staging, check and close. The result comes on the pin. Log: journalctl -u ${unitName(id)}`);
+      out(QUEUED);
+      return 0;
+    }
+
+    if (!merged) {
       // 7. Gate, in the test lane. A marker skips a commit that passed before.
       step = "gate";
       const marker = join(lockDir, `passed-${key}-${id}`);
@@ -366,10 +428,17 @@ export async function ship(input, deps) {
         });
         await progress(`Gate passes (${seconds} s)`);
       }
+      // The gate tested this commit. A commit made since then was not tested, and the clean up would delete it.
+      if (await head() !== commit) throw failure("the branch got a new commit while the gate ran: run ship again");
 
-      // 8. Push and merge. --force only for this pin's own branch, checked in step 1.
+      // 8. The pin can close while the release waits for its lanes: a closed pin ships nothing.
+      step = "pin";
+      const now = (await api.get(`/pins/${id}`)).pin;
+      if (now?.status !== "working") throw failure(`pin #${id} is ${now?.status ?? "missing"}`);
+
+      // Push and merge. --force only for this pin's own branch, checked in step 1.
       step = "merge";
-      await git([...CRED, "push", "-q", "--force", "origin", `HEAD:refs/heads/${branch}`]);
+      await git([...CRED, "push", "-q", "--force", "origin", `${commit}:refs/heads/${branch}`]);
       let number = pr?.state === "OPEN" ? pr.number : null;
       if (!number) {
         const created = await gh(["pr", "create", "-R", repo, "--head", branch, "--base", "main", `--title=${firstLine(message)}`, `--body=OnSpot pin #${id}.\n\n${summary}`]);
@@ -395,8 +464,15 @@ export async function ship(input, deps) {
     let shot;
     try { shot = await snapAfter(pin); } catch (error) { shot = { ok: null, text: `after shot failed: ${error.message}` }; }
     if (shot?.text) out(String(shot.text));
+    // The deploy proof on the pin: the verdict of the "after" shot.
+    const proof = shot?.check ? String(shot.check).replace(/^check: /, "") : String(shot?.text ?? "");
+    if (proof) await note(`Live check: ${proof}`);
     if (shot?.ok === false) {
       out(`The pinned element did not change as the pin asks. Look at the live page. Then fix the change and run ship again, or close with: pins done ${id} --summary "..." --commit ${merged}`);
+      await report(`Live on staging (${merged.slice(0, 7)}), but the pinned element did not change as the pin asks`, [
+        redact(String(shot.text ?? "")),
+        `Look at the live page. Then fix the change and run pins ship ${id} again, or close with: pins done ${id} --summary "..." --commit ${merged}`,
+      ]);
       return 4;
     }
 
@@ -424,12 +500,55 @@ export async function ship(input, deps) {
   } catch (error) {
     if (error instanceof Busy) {
       out("The lane is busy. Run the same command again.");
+      const waited = waitMs >= 60000 ? `${Math.round(waitMs / 60000)} min` : `${Math.round(waitMs / 1000)} s`;
+      await report(`Release stopped: the ${step === "gate" ? "test" : "release"} lane stayed busy for ${waited}${holder ? ` (pin #${holder} holds it)` : ""}`);
       return 3;
     }
     out(`ship stopped at ${step}: ${redact(String(error.message))}`);
     const lines = redact(String(error.output ?? "")).replace(/^\s*\n/, "").trimEnd();
     if (lines) for (const line of lines.split("\n").slice(-30)) out(line);
     out("Fix it and run the same command again.");
+    // A pin that is not working has its owner already: no stop goes on it.
+    if (step !== "pin") await report(`Release stopped at ${step}: ${redact(firstLine(error.message))}`, lines ? lines.split("\n").slice(-10) : []);
     return 1;
+  }
+}
+
+// Hands the rest of the ship to the transient unit onspot-ship-<id>, which runs `pins ship-unit <id>`. The input goes in
+// a job file, so no text of the session is on a command line (systemd-run expands $ in one) or in the process list.
+async function startUnit({ id, input, exec, lockDir, queue }) {
+  const job = join(lockDir, `ship-${id}.json`);
+  rmSync(job, { force: true });
+  writeFileSync(job, JSON.stringify(input), { flag: "wx", mode: 0o600 });
+  const env = process.env;
+  const set = { PATH: env.PATH || "/usr/local/bin:/usr/bin:/bin", HOME: env.HOME || "/root", PINS_PORT: env.PINS_PORT || "4750",
+    PINS_AGENT: env.PINS_AGENT || "agent", PINS_LOCK_DIR: lockDir };
+  for (const name of ["PINS_FACTS_DIR", "PLAYWRIGHT_CORE"]) if (env[name]) set[name] = env[name];
+  const result = await exec("systemd-run", [
+    `--unit=${unitName(id)}`, "--collect", "--quiet", `--description=OnSpot release of pin #${id}`,
+    `--property=RuntimeMaxSec=${UNIT_MAX_S}`, "--working-directory=/tmp",
+    ...Object.entries(set).map(([name, value]) => `--setenv=${name}=${value}`),
+    "--", queue.node, queue.cli, "ship-unit", id,
+  ], { cwd: "/tmp", timeoutMs: 60000 });
+  if (result.code !== 0) {
+    rmSync(job, { force: true });
+    throw failure(`systemd-run exited ${result.code}`, `${result.stdout}\n${result.stderr}`);
+  }
+}
+
+/**
+ * The release unit (`pins ship-unit <id>`): ships the pin from the job file of `pins ship`. It waits up to 60 minutes
+ * for each lane, writes each stop on the pin and removes the job file at the end. Same codes as ship().
+ */
+export async function shipUnit(id, deps) {
+  const lockDir = deps.lockDir ?? (process.env.PINS_LOCK_DIR || "/run/lock/onspot");
+  const job = join(lockDir, `ship-${id}.json`);
+  // A missing or broken job file stops at validate, and that stop goes on the pin.
+  let input = {};
+  try { input = JSON.parse(readFileSync(job, "utf8")) ?? {}; } catch {}
+  try {
+    return await ship({ ...input, id }, { waitMs: UNIT_WAIT_MS, ...deps, lockDir, queue: null, unit: true });
+  } finally {
+    rmSync(job, { force: true });
   }
 }

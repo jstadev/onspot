@@ -2,12 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { run, ship, takeLane } from "../src/ship.js";
+import { QUEUED, UNIT_MAX_S, UNIT_WAIT_MS, run, ship, shipUnit, takeLane } from "../src/ship.js";
 
 const NODE_DIR = dirname(process.execPath);
 
@@ -59,14 +59,18 @@ async function fixture(t, { manifest: edit } = {}) {
   const start = await git(origin, "rev-parse", "main");
 
   const pin = { id: 12, status: "working", url: "https://demo.koglabs.com/", targets: [{ selector: "h1", label: "h1" }] };
+  const pins = new Map([[12, pin]]);
   const calls = [];
   const prs = [];
   const gets = [];
   const posts = [];
   const lines = [];
-  const state = { projFails: 0, version: 0, shot: { ok: true, text: 'found h1 "Demo" 200x40 · color rgb(255, 0, 0)' } };
+  const state = { projFails: 0, projMs: 0, projRuns: [], version: 0, unit: "inactive", systemdRun: null, shot: { ok: true, text: 'found h1 "Demo" 200x40 · color rgb(255, 0, 0)' } };
 
-  async function fakeGh(args) {
+  // GitHub merges one PR at a time; so does this fake (two release units can merge close together).
+  let ghTurn = Promise.resolve();
+  const fakeGh = (args) => (ghTurn = ghTurn.then(() => fakeGhNow(args), () => fakeGhNow(args)));
+  async function fakeGhNow(args) {
     const flag = (name) => args[args.indexOf(name) + 1];
     const value = (name) => args.find((a) => a.startsWith(`${name}=`))?.slice(name.length + 1);
     const byNumber = () => prs.find((p) => p.number === Number(args[2]));
@@ -104,6 +108,9 @@ async function fixture(t, { manifest: edit } = {}) {
       state.projFails--;
       return { code: 1, stdout: "", stderr: "proj: demo staging v0.1.1 failed: health 502 at http://127.0.0.1:1/" };
     }
+    const began = Date.now();
+    if (state.projMs) await delay(state.projMs);
+    state.projRuns.push([began, Date.now()]);
     const sha = await git(origin, "rev-parse", "main");
     state.version++;
     return ok(`${args[1]}: staging runs v0.1.${state.version} (${sha.slice(0, 12)})\n`);
@@ -113,33 +120,39 @@ async function fixture(t, { manifest: edit } = {}) {
     calls.push({ file, args });
     if (file === "gh") return fakeGh(args);
     if (file === "proj") return fakeProj(args);
+    // The tests never reach the real systemd: a queued release is a recorded call here.
+    if (file === "systemctl") return ok(`${state.unit}\n`);
+    if (file === "systemd-run") return state.systemdRun ? state.systemdRun(args) : ok("");
     return run(file, args, options);
   };
+  const pinOf = (path) => pins.get(Number(path.split("/")[2]));
   const api = {
-    get: async (path) => { gets.push(path); return { pin: { ...pin } }; },
+    get: async (path) => { gets.push(path); const found = pinOf(path); return { pin: found ? { ...found } : null }; },
     post: async (path, body) => {
       posts.push({ path, body });
-      if (path.endsWith("/resolve")) pin.status = "done";
+      if (path.endsWith("/resolve")) pinOf(path).status = "done";
       return {};
     },
   };
 
-  const go = (input = {}, deps = {}) => ship(
-    { id: "12", dir: wt, summary: "Make the title red", paths: ["app.txt"], ...input },
-    { api, exec, lockDir, out: (line) => lines.push(line), snapAfter: async () => state.shot, sleep: async () => {}, ...deps },
-  );
+  const base = { api, exec, lockDir, out: (line) => lines.push(line), snapAfter: async () => state.shot, sleep: async () => {} };
+  const go = (input = {}, deps = {}) => ship({ id: "12", dir: wt, summary: "Make the title red", paths: ["app.txt"], ...input }, { ...base, ...deps });
+  // The release unit of a pin, after a queue call wrote its job file.
+  const unit = (id = "12", deps = {}) => shipUnit(id, { ...base, ...deps });
   const write = (file, text) => writeFileSync(join(wt, file), text);
   const projCalls = () => calls.filter((c) => c.file === "proj");
   const gitCalls = (sub) => calls.filter((c) => c.file === "git" && c.args.includes(sub));
   const originFile = (file) => git(origin, "show", `main:${file}`);
   const resolved = () => posts.filter((p) => p.path === "/pins/12/resolve");
+  const replies = () => posts.filter((p) => p.path === "/pins/12/replies").map((p) => p.body.body);
+  const steps = () => posts.filter((p) => p.path === "/pins/12/progress").map((p) => p.body.text);
   const text = () => lines.join("\n");
 
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
     for (const call of projCalls()) assert.ok(!call.args.includes("prod"), `proj called with prod: ${call.args.join(" ")}`);
   });
-  return { root, origin, main, wt, merger, lockDir, failFlag, start, pin, calls, prs, gets, posts, lines, state, go, write, projCalls, gitCalls, originFile, resolved, text };
+  return { root, origin, main, wt, merger, lockDir, failFlag, start, pin, pins, calls, prs, gets, posts, lines, state, go, unit, write, projCalls, gitCalls, originFile, resolved, replies, steps, text };
 }
 
 // Each expected start appears in this order in the lines.
@@ -169,7 +182,8 @@ test("(a) happy path: commit, gate, merge, staging, check, close and clean up", 
   assert.equal(await git(f.main, "branch", "--list", "pin12"), "");
   assert.deepEqual(readdirSync(f.lockDir), [], "no lock and no marker is left");
   assert.deepEqual(f.posts.filter((p) => p.path.endsWith("/progress")).map((p) => p.body.text.split(" (")[0]),
-    ["Gate passes", `Merged ${pr.mergeCommit.slice(0, 7)}`, "Live on staging v0.1.1"]);
+    ["Gate passes", `Merged ${pr.mergeCommit.slice(0, 7)}`, "Live on staging v0.1.1", 'Live check: found h1 "Demo" 200x40 · color rgb(255, 0, 0)']);
+  assert.deepEqual(f.replies(), [], "a blocking ship writes no reply");
   const push = f.gitCalls("push")[0].args;
   assert.deepEqual(push.slice(2, 6), ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]);
   assert.deepEqual(f.projCalls().map((c) => c.args), [["release", "demo", "staging"]]);
@@ -540,4 +554,184 @@ test("(o) a lock that names no process is taken over after one minute, not after
   age(31 * 60000);
   (await takeLane(file, "next", options))();
   assert.deepEqual(readdirSync(dir), []);
+});
+
+// The queue (the default of `pins ship`) and the release unit (`pins ship-unit`).
+const QUEUE = { node: "/opt/node/bin/node", cli: "/srv/pins/server/bin/pins.js" };
+const UNIT = "onspot-ship-12.service";
+const job = (f, id = 12) => join(f.lockDir, `ship-${id}.json`);
+const unitRuns = (f) => f.calls.filter((c) => c.file === "systemd-run");
+
+test("(p) queue: commit, check the base, write the job, start the release unit, print queued; no gate, push, release or close", async (t) => {
+  const f = await fixture(t);
+  f.write("app.txt", "one\nTWO\nthree\n");
+  assert.equal(await f.go({}, { queue: QUEUE }), 0, f.text());
+  inOrder(f.lines, ["Branch pin12, paths: 1", "Pin #12 is working", "Project demo", "Commit ", "No open PR yet", "Base is origin/main",
+    `Queued in unit ${UNIT}: gate, merge, release to staging, check and close. The result comes on the pin. Log: journalctl -u ${UNIT}`]);
+  assert.equal(f.lines.at(-1), QUEUED);
+  assert.equal(await git(f.wt, "status", "--porcelain", "--untracked-files=no"), "", "the change is in a commit");
+  const [call] = unitRuns(f);
+  const args = call.args;
+  assert.deepEqual(args.slice(0, 6), [`--unit=${UNIT}`, "--collect", "--quiet", "--description=OnSpot release of pin #12", `--property=RuntimeMaxSec=${UNIT_MAX_S}`, "--working-directory=/tmp"]);
+  assert.deepEqual(args.slice(args.indexOf("--")), ["--", QUEUE.node, QUEUE.cli, "ship-unit", "12"]);
+  assert.ok(args.includes(`--setenv=PINS_LOCK_DIR=${f.lockDir}`) && args.some((a) => a.startsWith("--setenv=PATH=")) && args.some((a) => a.startsWith("--setenv=PINS_AGENT=")));
+  assert.ok(!args.some((a) => a.includes("Make the title red")), "no session text on the command line");
+  assert.deepEqual(JSON.parse(readFileSync(job(f), "utf8")), { dir: f.wt, summary: "Make the title red", paths: ["app.txt"] });
+  assert.equal(statSync(job(f)).mode & 0o777, 0o600);
+  assert.deepEqual(f.steps(), [`Release queued (unit ${UNIT})`]);
+  assert.equal(f.calls.filter((c) => c.file === "bash").length, 0, "no gate");
+  assert.deepEqual([f.gitCalls("push").length, f.projCalls().length, f.resolved().length, f.prs.length], [0, 0, 0, 0]);
+
+  // The unit runs: a second call changes nothing and starts no second unit.
+  f.state.unit = "active";
+  f.write("app.txt", "one\nLATER\nthree\n");
+  f.lines.length = 0;
+  assert.equal(await f.go({}, { queue: QUEUE }), 0, f.text());
+  assert.deepEqual(f.lines.slice(-2), [`The release of pin #12 is queued already (unit ${UNIT}). Its result comes on the pin.`, QUEUED]);
+  assert.equal(unitRuns(f).length, 1);
+  assert.equal(f.gitCalls("commit").length, 1);
+  assert.equal(await git(f.wt, "status", "--porcelain", "--untracked-files=no"), "M app.txt");
+
+  // systemd refuses the unit: the call stops and leaves no job.
+  f.state.unit = "inactive";
+  f.state.systemdRun = () => ({ code: 1, stdout: "", stderr: "Failed to start transient service unit: Unit onspot-ship-12.service already exists." });
+  f.lines.length = 0;
+  assert.equal(await f.go({ paths: ["app.txt"] }, { queue: QUEUE }), 1);
+  inOrder(f.lines, ["ship stopped at queue: systemd-run exited 1", "Failed to start transient service unit"]);
+  assert.equal(existsSync(job(f)), false);
+});
+
+test("(q) the release unit ships the queued pin: gate, merge, staging, the live check on the pin, close; the job file goes", async (t) => {
+  const f = await fixture(t);
+  f.write("app.txt", "one\nTWO\nthree\n");
+  assert.equal(await f.go({}, { queue: QUEUE }), 0, f.text());
+  f.lines.length = 0;
+  f.state.shot = { ok: true, text: '#12 after: found h1 "Demo" · check: changed text', check: "check: changed text" };
+  assert.equal(await f.unit(), 0, f.text());
+  const [pr] = f.prs;
+  assert.deepEqual(f.resolved().map((p) => p.body), [{ summary: "Make the title red", commit: pr.mergeCommit }]);
+  assert.deepEqual(f.steps().map((s) => s.split(" (")[0]), ["Release queued", "Gate passes", `Merged ${pr.mergeCommit.slice(0, 7)}`, "Live on staging v0.1.1", "Live check: changed text"]);
+  assert.deepEqual(f.replies(), []);
+  assert.equal(existsSync(job(f)), false);
+  assert.equal(existsSync(f.wt), false);
+  assert.deepEqual(readdirSync(f.lockDir), []);
+});
+
+test("(r) a failed gate in the release unit: the reason and the end of the output on the pin, the pin stays working, nothing ships", async (t) => {
+  const f = await fixture(t);
+  f.write("app.txt", "one\nTWO\nthree\n");
+  assert.equal(await f.go({}, { queue: QUEUE }), 0, f.text());
+  writeFileSync(f.failFlag, "");
+  assert.equal(await f.unit(), 1, f.text());
+  assert.equal(f.steps().at(-1), "Release stopped at gate: release.test exited 1");
+  const [reply] = f.replies();
+  assert.match(reply, new RegExp(`^Release stopped at gate: release\\.test exited 1\\. The pin stays open \\(unit ${UNIT}; log: journalctl -u ${UNIT}\\)\\.\\n`));
+  assert.match(reply, /check failed: app is broken/);
+  assert.equal(f.pin.status, "working");
+  assert.equal(f.posts.filter((p) => /\/(ask|reopen|resolve)$/.test(p.path)).length, 0, "the runner decides the next step");
+  assert.deepEqual([f.gitCalls("push").length, f.projCalls().length], [0, 0]);
+  assert.equal(existsSync(job(f)), false);
+  // A job file that is gone stops at validate, and that stop is on the pin too.
+  assert.equal(await f.unit(), 1);
+  assert.match(f.replies().at(-1), /^Release stopped at validate: the summary must have 1 to 4000 characters\. The pin stays open/);
+});
+
+test("(s) two release units of one project run one after the other: one gate and one release at a time", { timeout: 60000 }, async (t) => {
+  const log = join(tmpdir(), `pins-gates-${process.pid}-${Date.now()}`);
+  t.after(() => rmSync(log, { force: true }));
+  // The first gate is long, so the second unit meets it in the test lane; the first release is slow, so it meets that too.
+  const f = await fixture(t, { manifest: (m) => { m.release.test = `w=$(basename $PWD); echo "s $w" >> ${log}; if [ $w = wt ]; then sleep 3; else sleep 0.3; fi; echo "e $w" >> ${log}`; } });
+  const wt2 = join(f.root, "wt2");
+  await git(f.main, "worktree", "add", "-q", "-b", "pin13", wt2);
+  f.pins.set(13, { ...f.pin, id: 13 });
+  f.state.projMs = 2500;
+  f.write("app.txt", "one\nTWO\nthree\n");
+  writeFileSync(join(wt2, "other.txt"), "thirteen\n");
+  assert.equal(await f.go({}, { queue: QUEUE }), 0, f.text());
+  assert.equal(await f.go({ id: "13", dir: wt2, summary: "Other line", paths: ["other.txt"] }, { queue: QUEUE }), 0, f.text());
+  const sleep = () => delay(10);
+  const first = f.unit("12", { sleep });
+  // The second unit starts while the first holds the test lane.
+  while (!existsSync(join(f.lockDir, "gate-demo.lock"))) await delay(5);
+  const second = f.unit("13", { sleep });
+  assert.deepEqual(await Promise.all([first, second]), [0, 0], f.text());
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["s wt", "e wt", "s wt2", "e wt2"], "the gates never overlap");
+  const [a, b] = f.state.projRuns;
+  assert.ok(a[1] <= b[0], "the releases never overlap");
+  for (const lane of ["test", "release"]) assert.ok(f.lines.includes(`Waiting for the ${lane} lane (pin #12 holds it)`), f.text());
+  assert.deepEqual([f.pins.get(12).status, f.pins.get(13).status], ["done", "done"]);
+  assert.equal(await f.originFile("app.txt"), "one\nTWO\nthree");
+  assert.equal(await f.originFile("other.txt"), "thirteen");
+});
+
+test("(t) the release unit waits at most 60 minutes for a lane, then writes the stop on the pin; a session call waits 4 minutes", async (t) => {
+  assert.equal(UNIT_WAIT_MS, 60 * 60_000);
+  assert.ok(UNIT_MAX_S * 1000 > 2 * UNIT_WAIT_MS + 3 * 30 * 60_000, "systemd stops the unit only after every limit in the code");
+  const f = await fixture(t);
+  f.write("app.txt", "one\nTWO\nthree\n");
+  assert.equal(await f.go({}, { queue: QUEUE }), 0, f.text());
+  const lock = join(f.lockDir, "gate-demo.lock");
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, pin: 7, at: new Date().toISOString() }));
+  let sleeps = 0;
+  assert.equal(await f.unit("12", { sleep: async () => { sleeps++; } }), 3, f.text());
+  assert.equal(sleeps, UNIT_WAIT_MS / 2000, "the unit polls the lane for 60 minutes");
+  assert.equal(f.steps().at(-1), "Release stopped: the test lane stayed busy for 60 min (pin #7 holds it)");
+  assert.match(f.replies()[0], /^Release stopped: the test lane stayed busy for 60 min \(pin #7 holds it\)\. The pin stays open/);
+  assert.equal(f.pin.status, "working");
+  assert.equal(f.gitCalls("push").length, 0);
+  // A blocking call keeps its 4 minutes and exit code 3, and writes nothing on the pin.
+  sleeps = 0;
+  f.posts.length = 0;
+  assert.equal(await f.go({}, { sleep: async () => { sleeps++; } }), 3);
+  assert.equal(sleeps, 240000 / 2000);
+  assert.deepEqual(f.replies(), []);
+});
+
+test("(u) the release unit: a negative element check leaves the pin working with the verdict and the next step on it", async (t) => {
+  const f = await fixture(t);
+  f.write("app.txt", "one\nTWO\nthree\n");
+  assert.equal(await f.go({}, { queue: QUEUE }), 0, f.text());
+  f.state.shot = { ok: false, text: '#12 after: found h1 "Demo" · check: the text did not change', check: "check: the text did not change" };
+  assert.equal(await f.unit(), 4, f.text());
+  const merged = f.prs[0].mergeCommit;
+  assert.deepEqual(f.steps().slice(-2), ["Live check: the text did not change", `Live on staging (${merged.slice(0, 7)}), but the pinned element did not change as the pin asks`]);
+  const [reply] = f.replies();
+  assert.match(reply, /check: the text did not change/);
+  assert.ok(reply.endsWith(`or close with: pins done 12 --summary "..." --commit ${merged}`), reply);
+  assert.equal(f.resolved().length, 0);
+  assert.equal(f.pin.status, "working");
+});
+
+test("(v) a pin that closes while its gate runs ships nothing, and no stop goes on it", async (t) => {
+  const flag = join(tmpdir(), `pins-dismissed-${process.pid}-${Date.now()}`);
+  t.after(() => rmSync(flag, { force: true }));
+  const f = await fixture(t, { manifest: (m) => { m.release.test = `touch ${flag}`; } });
+  f.write("app.txt", "one\nTWO\nthree\n");
+  assert.equal(await f.go({}, { queue: QUEUE }), 0, f.text());
+  const get = f.pins.get(12);
+  Object.defineProperty(get, "status", { get: () => (existsSync(flag) ? "dismissed" : "working"), set() {} });
+  assert.equal(await f.unit(), 1);
+  assert.ok(f.lines.includes("ship stopped at pin: pin #12 is dismissed"), f.text());
+  assert.deepEqual([f.gitCalls("push").length, f.prs.length, f.projCalls().length, f.replies().length], [0, 0, 0, 0]);
+});
+
+test("(w) a commit on the branch while the gate runs stops before the push: an untested commit never ships", async (t) => {
+  const f = await fixture(t, { manifest: (m) => { m.release.test = "git -c user.name=x -c user.email=x@example.com commit -q --allow-empty -m later"; } });
+  f.write("app.txt", "one\nTWO\nthree\n");
+  assert.equal(await f.go(), 1);
+  assert.ok(f.lines.includes("ship stopped at gate: the branch got a new commit while the gate ran: run ship again"), f.text());
+  assert.equal(f.gitCalls("push").length, 0);
+});
+
+test("(x) a lane holder keeps its lock fresh, so a gate that runs longer than 30 minutes keeps its lane", async (t) => {
+  // The gate makes its own lock 31 minutes old, waits, and passes only when the lock is fresh again (cwd wt, locks ../locks).
+  const gate = (m) => { m.release.test = 'L=../locks/gate-demo.lock; touch -d "31 minutes ago" $L; sleep 0.5; test -n "$(find $L -mmin -1)"'; };
+  const f = await fixture(t, { manifest: gate });
+  f.write("app.txt", "one\nTWO\nthree\n");
+  assert.equal(await f.go({}, { refreshMs: 50 }), 0, f.text());
+  // Without a refresh in that time the lock stays old, and the same gate fails.
+  const g = await fixture(t, { manifest: gate });
+  g.write("app.txt", "one\nTWO\nthree\n");
+  assert.equal(await g.go({}, { refreshMs: 60_000 }), 1);
+  assert.ok(g.lines.includes("ship stopped at gate: release.test exited 1"), g.text());
 });

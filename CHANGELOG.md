@@ -6,6 +6,13 @@ The headings are versions of the contract (`docs/protocol.md`). The extension ha
 
 ## [Unreleased]
 
+### Changed
+
+- `pins ship` queues the release (2026-11-29). In 14 days Triad stopped 14 pin sessions at its 105-minute limit: each one waited in `pins ship` or ran it again, because on a busy host the headerX gate stopped at its 480 s limit again and again and the test lane made the other pins of the project wait. The call now commits, starts the release unit `onspot-ship-<id>.service` (`systemd-run --collect`, one unit per pin), prints `queued; this session can end` and exits 0. The unit (`pins ship-unit <id>`) runs the gate, the merge, the staging release and the element check, waits at most 60 minutes for each lane and resolves the pin. When it stops, it writes the step and an agent reply with the reason and the end of the output on the pin and leaves the pin open. `pins ship --wait` keeps the blocking call.
+- `pins ship`: a gate step and the release may run 30 minutes each (before: 8). A lane holder touches its lock file every minute, so a step longer than 30 minutes keeps its lane.
+- `pins ship` posts the verdict of the "after" shot as the step `Live check: <verdict>`, pushes the commit that the gate tested, stops when the branch got a new commit during the gate, and stops before the merge when the pin closed during the gate.
+- Runner: a pin whose session ended waits while its release unit runs; then the retry or the question follows as before. A run whose session ended holds no `MAX_RUNS` slot. The prompt tells the session to end at `queued; this session can end`; the texts about lane retries, exit codes 3 and 4 and the 10-minute call timeout are gone.
+
 ## [3.6] - 2026-11-15
 
 Extension 0.7.0.

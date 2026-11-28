@@ -32,7 +32,7 @@ export class FakeClock {
   }
 }
 
-export function harness(t, { clock = new FakeClock(), config = {}, resolveProject, initial = [], autofix = true, bulk, account = "claude", brief, shoot } = {}) {
+export function harness(t, { clock = new FakeClock(), config = {}, resolveProject, initial = [], autofix = true, bulk, account = "claude", brief, shoot, releasing } = {}) {
   const pins = new Map(initial.map((pin) => [pin.id, structuredClone(pin)]));
   const requests = [], delegates = [], checks = [], logs = [], streams = [], tasks = new Map(), order = [];
   let intercept, onDelegate, serial = 100;
@@ -117,7 +117,7 @@ export function harness(t, { clock = new FakeClock(), config = {}, resolveProjec
     },
   };
   const defaultResolver = async (host) => ({ name: host.split(".")[0], dir: "/tmp/project", candidates: [host.split(".")[0]] });
-  const runner = createRunner({ fetch, clock, triad, resolveProject: resolveProject || defaultResolver, buildPrompt, brief, shoot,
+  const runner = createRunner({ fetch, clock, triad, resolveProject: resolveProject || defaultResolver, buildPrompt, brief, shoot, releasing,
     config: { log: (line) => logs.push(line), ...config } });
   t.after(() => runner.stop());
   return {

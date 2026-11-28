@@ -55,6 +55,14 @@ attach control in the note popup and the reply box, and image strips in the card
 Triad accepts every model name (triad #46), so a pin that names Fable or Haiku runs its session on
 that model. The detour through an Opus session and `maestro session` (`delegateTo`) is gone.
 
+2026-11-29 (the queued release): in 14 days Triad stopped 14 pin sessions at its 105-minute limit. Each one waited in
+`pins ship` or ran it again and again: on a busy host (load 20 to 40) the headerX gate ran longer than its 480 s limit
+and stopped, again and again, while the test lane made the other pins of the project wait. Now `pins ship` commits, queues the
+gate, the merge and the staging release in the release unit `onspot-ship-<id>.service` (systemd), prints `queued; this
+session can end` and returns. The unit closes the pin, or writes on the pin why not and leaves it open. The runner waits
+for the unit before it retries or asks. `pins ship --wait` keeps the blocking call. A gate step and the release may run
+30 minutes each.
+
 ## Parts and owners
 
 | Part | Path | What it does |
@@ -507,7 +515,8 @@ pins shot <id> before|after <file>
 pins images <id> [--dir D]
 pins snap <id> before|after [--url U] [--selector S] [--pad 40]
 pins check <id> --url U [--selector S] [--pad 40]
-pins ship <id> --dir <worktree> --summary "..." [--message "..."] <path> [<path> ...]
+pins ship <id> --dir <worktree> --summary "..." [--message "..."] [--wait] <path> [<path> ...]
+pins ship-unit <id>                      # only the release unit runs this; it is not in the usage text
 ```
 
 Only `--name` is an option. A text may start with one dash (`pins progress 12 "- tests pass"`); a
@@ -559,14 +568,42 @@ verdict as `warning: ...` on stderr and still closes the pin.
 `os.tmpdir()`, `/tmp` by default), saves the facts as kind `check` and prints the snap line
 and the verdict against the "before" facts. It uploads nothing and changes no pin.
 
-**`pins ship`** (`server/src/ship.js`) ships one pin in one blocking call. `--dir` is the session's
+**`pins ship`** (`server/src/ship.js`) ships one pin. `--dir` is the session's
 worktree; the paths are the changed files (explicit paths only). Steps: check the input and the
 pin (`working`); read `deploy/project.json` from `origin/main` (it needs `key`, `repo`, a gate and a
 staging channel, else "ship by hand"); commit the paths; rebase on `origin/main` when main moved;
-run the gate (`release.build`, then `release.test`) one time; push the branch; create and
-squash-merge the PR; `proj release <key> staging`; take the "after" shot and judge the element;
-`resolve` the pin with the merge commit; remove the worktree. It posts the progress steps
-"Gate passes", "Merged <sha>" and "Live on staging <version>" itself.
+run the gate (`release.build`, then `release.test`, each at most 30 minutes) one time; stop when the
+branch got a new commit while the gate ran; stop when the pin is not `working` any more; push the
+gated commit; create and squash-merge the PR; `proj release <key> staging` (at most 30 minutes);
+take the "after" shot and judge the element; `resolve` the pin with the merge commit; remove the
+worktree. It posts the progress steps "Gate passes", "Merged <sha>", "Live on staging <version>" and
+"Live check: <verdict>" (the deploy proof, 2026-11-29) itself.
+
+- **Queue** (the default since 2026-11-29). The call does the steps up to the rebase. Then it writes
+  the job file `<PINS_LOCK_DIR>/ship-<id>.json` (mode 0600: `dir`, `summary`, `message`, `paths`) and
+  starts the release unit: `systemd-run --unit=onspot-ship-<id>.service --collect --quiet
+  --description=... --property=RuntimeMaxSec=14400 --working-directory=/tmp --setenv=...` (`PATH`,
+  `HOME`, `PINS_PORT`, `PINS_AGENT`, `PINS_LOCK_DIR`, and `PINS_FACTS_DIR` and `PLAYWRIGHT_CORE` when
+  set) `-- <node> <pins.js> ship-unit <id>`. No text of the session goes on a command line. It posts
+  the step `Release queued (unit onspot-ship-<id>.service)`, prints `Queued in unit ...` and as its
+  last line `queued; this session can end`, and exits 0. While the unit of the pin runs (`systemctl
+  show --property=ActiveState --value` says `active`, `activating`, `deactivating` or `reloading`), a
+  new call changes no file and no git state, prints that the release is queued already and the same
+  last line, and exits 0. systemd refuses a second unit with the same name, so a pin has one unit.
+- **The release unit** (`pins ship-unit <id>`) reads the job file, runs the steps of `--wait` with a
+  wait of at most 60 minutes for each lane, and removes the job file at the end. When the release
+  ends well it resolves the pin (above). Each stop writes on the pin and leaves it open (`working`):
+  the step `Release stopped at <step>: <reason>`, `Release stopped: the <test|release> lane stayed busy
+  for 60 min (pin #<n> holds it)` or `Live on staging (<sha>), but the pinned element did not change as
+  the pin asks`, then an agent reply with the same text, `The pin stays open (unit
+  onspot-ship-<id>.service; log: journalctl -u onspot-ship-<id>.service).` and the last 10 lines of
+  the output (redacted; for the element check the verdict and the `pins done` command). A stop at the
+  `pin` step (the pin is not `working`, also when it closed while the gate ran) writes nothing. The
+  runner then retries the pin or asks him (Auto-fix runner, item 10). systemd stops a unit after 4
+  hours (two lane waits, two gate steps, the release and a margin); the runner then finds the pin
+  `working` without a unit and does the same.
+- **`--wait`** runs every step in the call, waits at most 4 minutes for a lane (then exit code 3) and
+  writes no stop on the pin. It is for a human at a terminal.
 
 - Lanes: the gate runs inside the lock `gate-<key>` and the release inside `release-<key>` (files
   `<name>.lock` in `PINS_LOCK_DIR`, default `/run/lock/onspot`, `{ pid, pin, at }`). Sessions
@@ -578,7 +615,9 @@ squash-merge the PR; `proj release <key> staging`; take the "after" shot and jud
   together both step back and try again. A guard file of a process that is gone, or one older than
   60 s, is removed. So two waiters cannot both take a lane, and a release cannot remove the lock
   of the next holder. A release that finds the guard busy for 5 s leaves its lock; that lock is
-  stale when the process ends. A wait over 4 minutes ends with exit code 3.
+  stale when the process ends. The holder touches its lock file every minute, so a gate or a release
+  that runs longer than 30 minutes keeps its lane. A call with `--wait` gives up after 4 minutes
+  (exit code 3), the release unit after 60 minutes.
 - It is safe to run again: a merged PR resumes at the release, and a gate that passed for the same
   commit does not run twice.
 - A listed path whose deletion is staged already (after `git revert --no-commit` or `git rm`: it is in no
@@ -593,7 +632,8 @@ squash-merge the PR; `proj release <key> staging`; take the "after" shot and jud
 
 Exit 0 on success, 1 on an API error (message on stderr), 2 on bad usage (usage on stderr).
 `pins ship` also returns 1 when a step fails (it names the step and prints the end of its
-output), 3 when a lane is busy and 4 when the change is live but the element check is negative.
+output), 3 when a lane is busy and 4 when the change is live but the element check is negative. A
+queued call returns 0. `pins ship-unit` returns the same codes as `pins ship --wait`.
 
 ## Extension
 
@@ -1014,6 +1054,8 @@ code, writes git state or deploys. A Claude session does that, under the standin
    it stays queued until a slot is free, and the runner logs the limit once per pin. After a failed
    delegation, new runs pause for 30 s; no other rule holds a queued pin. After a failed delegation
    each pin gets `ask` (`Auto-fix could not start a fix run (<code>). Reply to retry, or dismiss it.`).
+   A run whose session ended holds no slot of `MAX_RUNS` and `MAX_RUNS_PER_PROJECT`, also while its pins
+   wait for a release unit (item 10).
    If the server does not take the question, the runner sends it again every 30 s; a pin that he
    changed since gets none. A budget file that cannot be read does not stop the runner: with
    `MAX_RUNS_PER_DAY` set, the UTC day counts as used, and the next run writes a good file.
@@ -1093,6 +1135,13 @@ code, writes git state or deploys. A Claude session does that, under the standin
     and `reopen`; the next run starts at once. Else such a pin gets `ask` with
     `The run ended without a result (<status>, exit <code>): <last line>. Reply to retry, or dismiss it.`
     A `gone` run never retries; its text is `(gone, exit null): Triad does not know this task`.
+    **Release unit** (2026-11-29; `runner/src/release.js`): before these rules, a pin that is `working` with
+    this run is checked with `systemctl show --property=ActiveState --value onspot-ship-<id>.service`. While
+    the unit is `active`, `activating`, `deactivating` or `reloading`, the session queued its release and the
+    pin waits for the unit: the runner logs `release unit runs pin=<id>` one time and looks again at each watch.
+    A failed look is a cleanup failure (logged, tried again at the next watch) and writes nothing. When the unit
+    is gone, the rules of this item apply: a pin that the unit closed needs nothing, and a pin that it left
+    `working` gets the retry or the question.
     A pin that is `queued` with no run: when its `reopens` is an integer and higher than when the
     run took the pin, he sent it back while the run still ran; it leaves the run and starts its own
     run at once. Else (its claim never worked, its own session reopened it, or the pin is older
@@ -1144,9 +1193,11 @@ code, writes git state or deploys. A Claude session does that, under the standin
 15. **Prompt with a brief.** The card and the hints follow the project line. With a card, step 2
     says to read the project memory only when the card and the hints do not answer the question.
     With hints, step 4 starts at the hints. With the harness shot, step 6 says not to take the
-    "before" shot. With `ship` true, steps 5, 8 and 9 name `pins ship` as the one ship command and
-    say that it closes the pin and that its output is the live check (no second look at the live
-    page). The lean line follows the model line. Without brief, shot and
+    "before" shot. With `ship` true, steps 5, 8 and 9 name `pins ship` as the one ship command: it
+    commits and queues the release unit, which closes the pin. When it prints `queued; this session can
+    end`, the session ends at once: no wait for the release, no look at the unit or the live page, no
+    second ship (2026-11-29). The hard end state then also allows a queued release, and the report
+    line names the live check or the release unit. The lean line follows the model line. Without brief, shot and
     profile the prompt is the v3.1 text.
 16. **Revert run** (v3.5). A queued pin with `revert` starts its own run, also with bulk mode on (it never
     joins a bulk run). Label `Pin #12 · Go back: <title> · Opus 5.5 high`. The model rule of item 6 holds,
@@ -1163,7 +1214,8 @@ code, writes git state or deploys. A Claude session does that, under the standin
     newest first (fetch first when git does not know it; a commit that is undone already is skipped; when
     a later commit changed the same lines, keep the later work and remove only the change of this pin),
     2 to 4 progress steps, the ship (with `ship` true: `pins ship <id> --dir <worktree> --message "Revert
-    pin #<id>: ..." --summary "..." <every changed file, also deleted ones>`; else the project ship and
+    pin #<id>: ..." --summary "..." <every changed file, also deleted ones>`, then the end of the session at
+    `queued; this session can end`, as in item 15; else the project ship and
     `pins done <id> --summary ... --commit <sha>`), ask only when a commit cannot be found or the undo
     would remove other work, never dismiss (if the old version is live already, `pins done` without a
     commit), and the hard end state.
@@ -1213,7 +1265,7 @@ code, writes git state or deploys. A Claude session does that, under the standin
    gets `ask`.
 7. **Brief (v3.2).** A bulk prompt holds the project card one time and the source hints of each pin, and
    the harness takes the "before" shot of each pin. A bulk run has the full start and ships by hand
-   (`pins ship` closes one pin per call).
+   (`pins ship` takes one pin per call).
 
 ### `maestro session` (repo `jstadev/dev-chrome`, `bin/maestro`)
 
