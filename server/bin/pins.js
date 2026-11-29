@@ -105,7 +105,12 @@ const headers = { "X-Pins-Agent": process.env.PINS_AGENT || "agent" };
 async function send(path, init = {}) {
   const response = await fetch(base + path, { ...init, headers: { ...headers, ...init.headers } });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || `pins server returned HTTP ${response.status}`);
+  if (!response.ok) {
+    // The status and the Retry-After (ms, at most 60 s) let the release unit try a write again (src/ship.js).
+    const seconds = Number(response.headers.get("retry-after"));
+    throw Object.assign(new Error(data.error || `pins server returned HTTP ${response.status}`),
+      { status: response.status, retryAfter: seconds > 0 ? Math.min(seconds, 60) * 1000 : 0 });
+  }
   return data;
 }
 const request = (path, body) => send(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });

@@ -3,7 +3,7 @@
 // runs it all in one blocking call. Every step is safe to run again. The gate and the release run in one lane per
 // project (a lock file).
 import { spawn } from "node:child_process";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ID_RE } from "./id.js";
 
@@ -30,13 +30,18 @@ const GATE_MS = 30 * 60_000;
 const RELEASE_MS = 30 * 60_000;
 // The release unit waits this long for each lane. A call with --wait waits 4 minutes and then exits 3.
 export const UNIT_WAIT_MS = 60 * 60_000;
-// systemd stops the unit after this time: two lane waits, the two gate steps, the release and a margin.
-export const UNIT_MAX_S = 4 * 3600;
+// systemd stops the unit after this time: three lane waits (a busy lane gets one more wait), the two gate steps, the
+// release and a margin.
+export const UNIT_MAX_S = 5 * 3600;
 // A lane holder touches its lock file this often, so a step that runs longer than 30 minutes keeps its lane.
 const REFRESH_MS = 60_000;
 export const QUEUED = "queued; this session can end";
 export const unitName = (id) => `onspot-ship-${id}.service`;
 const RUNNING = new Set(["active", "activating", "deactivating", "reloading"]);
+// The run of a runner session. The runner retries or asks him when the unit stops; any other session has ended.
+const RUNNER_RUN = /^triad:[1-9][0-9]*$/;
+// A write to the pin is tried this often: the write limit (429 with Retry-After) and a short server restart pass.
+const WRITE_TRIES = 4;
 const NO_MANIFEST = "this project has no staging manifest: ship by hand";
 
 class Busy extends Error {
@@ -134,6 +139,57 @@ function readManifest(text) {
 const gone = (pid) => {
   try { process.kill(pid, 0); return false; } catch (error) { return error.code === "ESRCH"; }
 };
+// The lock folder holds the job files that the root unit trusts. Only a folder of this user that no other user can
+// write is safe: /run/lock is world-writable, and after a reboot any user can make the folder first.
+function lockFolder(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const info = lstatSync(dir);
+  if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0) {
+    throw failure(`the lock folder ${dir} must be a folder of this user with no group or other access`);
+  }
+}
+
+// The job file of a release: never through a link, and only a file of this user.
+function readJob(file) {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.uid !== process.getuid()) throw failure(`${file} is not a file of this user`);
+    return JSON.parse(readFileSync(fd, "utf8")) ?? {};
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// Calls a write or read of the pin again after a 429 (its Retry-After), a 5xx or no answer. Other refusals throw at once.
+async function retried(call, sleep) {
+  for (let tries = 1; ; tries++) {
+    try {
+      return await call();
+    } catch (error) {
+      const status = error.status;
+      if (tries >= WRITE_TRIES || (Number.isInteger(status) && status !== 429 && status < 500)) throw error;
+      await sleep(Math.min(Number(error.retryAfter) || tries * 2000, 60_000));
+    }
+  }
+}
+
+// True while the release unit of the pin runs. A failed look counts as no unit.
+async function unitRuns(exec, id) {
+  const state = await exec("systemctl", ["show", "--property=ActiveState", "--value", unitName(id)], { cwd: "/tmp", timeoutMs: 30000 });
+  return state.code === 0 && RUNNING.has(state.stdout.trim());
+}
+
+// A stop goes on the pin as a question only when the pin is working in the run that queued the release and that run
+// is not a runner run: no runner looks at it. A pin that he sent back, or that another run has, gets a reply.
+const asks = (pin, run) => pin?.status === "working" && (pin.run ?? null) === (run ?? null) && !RUNNER_RUN.test(pin.run ?? "");
+
+// Writes a stop of the release unit on the pin: a reply, or a question, so the pin goes to "Needs you".
+async function postStop({ api, id, body, ask, sleep }) {
+  const text = body.length > 4000 ? `${body.slice(0, 3999)}…` : body;
+  await retried(() => api.post(`/pins/${id}/${ask ? "ask" : "replies"}`, ask ? { question: text } : { body: text }), sleep);
+}
+
 // A sleep that does not return to the event loop: the release runs in a signal handler.
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
@@ -235,25 +291,29 @@ export async function takeLane(file, body, { waitMs, sleep, onWait = () => {} })
 }
 
 /**
- * @param {{ id: string, dir: string, summary: string, message?: string, paths: string[] }} input
+ * @param {{ id: string, dir: string, summary: string, message?: string, paths: string[], run?: string|null }} input
  * @param {{ api: { get(path), post(path, body) }, snapAfter: (pin) => Promise<{ ok: boolean|null, text: string, check?: string }>,
  *           out: (line: string) => void, exec?, lockDir?, waitMs?, gateMs?, sleep?, refreshMs?,
- *           queue?: { node: string, cli: string }, unit?: boolean }} deps
- * queue: commit, then hand the rest to the release unit and return. unit: this process is the release unit; it writes
- * every stop on the pin and leaves the pin open.
+ *           queue?: { node: string, cli: string }, unit?: boolean, halted?: () => boolean, busyAgain?: boolean }} deps
+ * queue: commit, then hand the rest to the release unit and return. unit: this process is the release unit; it acts
+ * for input.run only (the run that queued it), writes every stop on the pin and leaves the pin open. halted: the unit
+ * got a stop signal; no program starts and no stop is written. busyAgain: a busy lane writes no stop (the unit waits
+ * one more time).
  * @returns {Promise<number>} 0 shipped and closed, or queued; 1 a step failed; 3 a lane is busy, run again; 4 live, but the element check failed
  */
 export async function ship(input, deps) {
   const { api, snapAfter, out, queue } = deps;
-  const exec = deps.exec ?? run;
+  const halted = () => Boolean(deps.halted?.());
+  const exec = (file, args, options) => (halted() ? Promise.resolve({ code: 1, stdout: "", stderr: "the release unit was stopped" }) : (deps.exec ?? run)(file, args, options));
   const lockDir = deps.lockDir ?? (process.env.PINS_LOCK_DIR || "/run/lock/onspot");
   const waitMs = deps.waitMs ?? 240000;
   const gateMs = deps.gateMs ?? GATE_MS;
   const refreshMs = deps.refreshMs ?? REFRESH_MS;
   const sleep = deps.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
   const id = String(input?.id ?? "");
+  const queuedBy = input?.run ?? null;
   let step = "validate";
-  let root, branch, holder;
+  let root, branch, holder, current;
 
   const git = async (args, { repo = root, check = true } = {}) => {
     const result = await exec("git", ["-C", repo, ...args], { cwd: "/tmp", env: GIT_ENV, timeoutMs: 120000 });
@@ -262,20 +322,35 @@ export async function ship(input, deps) {
   const gh = async (args) => need(await exec("gh", args, { cwd: "/tmp", timeoutMs: 120000 }), `gh ${args[0]} ${args[1]}`);
   const head = async () => (await git(["rev-parse", "HEAD"])).stdout.trim();
   const note = async (text) => {
-    try { await api.post(`/pins/${id}/progress`, { text: text.slice(0, 120) }); } catch {}
+    try { await retried(() => api.post(`/pins/${id}/progress`, { text: text.slice(0, 120) }), sleep); } catch {}
   };
   const progress = async (text) => {
     out(text);
     await note(text);
   };
+  // The pin must be working, and for the release unit it must still be in the run that queued it: after a Reopen or
+  // another start the pin has a new owner, and that owner's work must not be merged, closed or deleted.
+  const mine = async () => {
+    // After a stop signal the unit merges and closes nothing.
+    if (halted()) throw failure("the release unit was stopped");
+    current = (await retried(() => api.get(`/pins/${id}`), sleep)).pin;
+    if (current?.status !== "working") throw failure(`pin #${id} is ${current?.status ?? "missing"}`);
+    if (deps.unit && (current.run ?? null) !== queuedBy) {
+      throw Object.assign(failure(`pin #${id} is in ${current.run ?? "no run"} now, not in ${queuedBy ?? "no run"} that queued this release`), { owner: true });
+    }
+    return current;
+  };
   // The release unit writes each stop on the pin: a step, then a reply with the reason, the end of the output and the
-  // log. The pin stays open; the runner then retries it or asks the Chairman (docs/protocol.md, runner item 10).
-  const report = async (text, lines = []) => {
-    if (!deps.unit) return;
+  // log. The pin stays open; the runner then retries it or asks the Chairman (docs/protocol.md, runner item 10). A pin
+  // that is not in a runner run gets the stop as a question: no runner looks at it.
+  const report = async (text, lines = [], { ask = true } = {}) => {
+    if (!deps.unit || halted()) return;
     const unit = unitName(id);
     await note(text);
     const body = [`${text}. The pin stays open (unit ${unit}; log: journalctl -u ${unit}).`, ...lines].join("\n");
-    try { await api.post(`/pins/${id}/replies`, { body: body.length > 4000 ? `${body.slice(0, 3999)}…` : body }); }
+    let pin = current;
+    if (!pin && ask) try { pin = (await retried(() => api.get(`/pins/${id}`), sleep)).pin; } catch {}
+    try { await postStop({ api, id, body, ask: ask && asks(pin, queuedBy), sleep }); }
     catch (error) { out(`Note: the stop is not on the pin: ${redact(firstLine(error.message))}`); }
   };
 
@@ -314,8 +389,26 @@ export async function ship(input, deps) {
     return view.mergeCommit.oid;
   }
 
+  // 6. Base: the commit on top of origin/main.
+  async function base(commit) {
+    step = "base";
+    await git([...CRED, "fetch", "-q", "origin", "main"]);
+    const based = (await git(["merge-base", "--is-ancestor", "origin/main", "HEAD"], { check: false })).code === 0;
+    if (!based) {
+      const rebase = await git(["rebase", "-q", "origin/main"], { check: false });
+      if (rebase.code !== 0) {
+        await git(["rebase", "--abort"], { check: false });
+        throw failure("main changed the same lines", `${rebase.stdout}\n${rebase.stderr}`);
+      }
+      commit = await head();
+    }
+    out(based ? "Base is origin/main" : `Rebased on origin/main: ${commit.slice(0, 7)}`);
+    return commit;
+  }
+
   try {
     // 1. Validate. No git write happens before the pin check.
+    lockFolder(lockDir);
     const bad = badInput({ ...input, id });
     if (bad) throw failure(bad);
     const { dir, summary, paths } = input;
@@ -328,13 +421,11 @@ export async function ship(input, deps) {
     if ((await git(["rev-parse", "--show-toplevel"])).stdout.trim() !== root) throw failure(`${dir} is not the top folder of a git checkout`);
     branch = (await git(["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
     if (["main", "master", "HEAD"].includes(branch) || !BRANCH_RE.test(branch)) throw failure(`ship needs a pin branch, not ${branch}`);
-    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
     out(`Branch ${branch}, paths: ${files.length}`);
 
     // 2. Pin.
     step = "pin";
-    const { pin } = await api.get(`/pins/${id}`);
-    if (pin?.status !== "working") throw failure(`pin #${id} is ${pin?.status ?? "missing"}`);
+    const pin = await mine();
     out(`Pin #${id} is working`);
 
     // 3. Manifest, from main, not from the working files.
@@ -348,11 +439,18 @@ export async function ship(input, deps) {
     const domain = manifest.channels.staging.domains[0];
     out(`Project ${key} (${repo}), staging ${domain}`);
 
-    // One release unit per pin. While it runs it has the pin and its branch: this call changes nothing.
-    if (queue) {
+    // One release unit per pin. While it runs it has the pin and its branch: a call changes nothing. The same call
+    // again (no new change, the same run) is told that its release is queued; new work, another run or --wait stops,
+    // so no change is left uncommitted behind a "queued" line.
+    if (!deps.unit) {
       step = "queue";
-      const state = await exec("systemctl", ["show", "--property=ActiveState", "--value", unitName(id)], { cwd: "/tmp", timeoutMs: 30000 });
-      if (state.code === 0 && RUNNING.has(state.stdout.trim())) {
+      if (await unitRuns(exec, id)) {
+        const busy = Object.assign(failure(`a release of pin #${id} runs; wait for its result`), { wait: true });
+        if (!queue) throw busy;
+        let job = {};
+        try { job = readJob(join(lockDir, `ship-${id}.json`)); } catch {}
+        const changed = (await git(["status", "--porcelain", "--", ...files])).stdout.trim() !== "";
+        if (changed || (job.run ?? null) !== (pin.run ?? null)) throw busy;
         out(`The release of pin #${id} is queued already (unit ${unitName(id)}). Its result comes on the pin.`);
         out(QUEUED);
         return 0;
@@ -382,26 +480,12 @@ export async function ship(input, deps) {
       out(`PR #${pr.number} is merged already (${merged.slice(0, 7)}): go to the release`);
     } else out(pr?.state === "OPEN" ? `PR #${pr.number} is open` : "No open PR yet");
 
-    if (!merged) {
-      // 6. Base.
-      step = "base";
-      await git([...CRED, "fetch", "-q", "origin", "main"]);
-      const based = (await git(["merge-base", "--is-ancestor", "origin/main", "HEAD"], { check: false })).code === 0;
-      if (!based) {
-        const rebase = await git(["rebase", "-q", "origin/main"], { check: false });
-        if (rebase.code !== 0) {
-          await git(["rebase", "--abort"], { check: false });
-          throw failure("main changed the same lines", `${rebase.stdout}\n${rebase.stderr}`);
-        }
-        commit = await head();
-      }
-      out(based ? "Base is origin/main" : `Rebased on origin/main: ${commit.slice(0, 7)}`);
-    }
-
-    // Queue: the release unit runs the gate, the merge, the release, the check and the close. The session can end.
+    // Queue: the base check tells a conflict to the session, which is still there. The release unit runs the gate,
+    // the merge, the release, the check and the close. The session can end.
     if (queue) {
+      if (!merged) commit = await base(commit);
       step = "queue";
-      await startUnit({ id, input: { dir: input.dir, summary, message: input.message, paths }, exec, lockDir, queue });
+      await startUnit({ id, input: { dir: input.dir, summary, message: input.message, paths, run: pin.run ?? null }, exec, lockDir, queue, out });
       await note(`Release queued (unit ${unitName(id)})`);
       out(`Queued in unit ${unitName(id)}: gate, merge, release to staging, check and close. The result comes on the pin. Log: journalctl -u ${unitName(id)}`);
       out(QUEUED);
@@ -409,44 +493,49 @@ export async function ship(input, deps) {
     }
 
     if (!merged) {
-      // 7. Gate, in the test lane. A marker skips a commit that passed before.
+      // 6 to 8 in the test lane: base, gate, pin check, push and merge. The next release of the project gets the lane
+      // only when this merge is on main, so its base and its gate hold this change: no merge puts an untested
+      // combination on main.
       step = "gate";
-      const marker = join(lockDir, `passed-${key}-${id}`);
-      let passedBefore = false;
-      try { passedBefore = readFileSync(marker, "utf8").trim() === commit; } catch {}
-      if (passedBefore) await progress(`Gate passes (${commit.slice(0, 7)} passed before)`);
-      else {
-        const env = { PATH: [node, "/usr/local/bin", "/usr/bin", "/bin"].filter(Boolean).join(":"), HOME: process.env.HOME ?? "/root", CI: "1", LANG: "C.UTF-8" };
-        const seconds = await inLane(`gate-${key}`, "test", async () => {
+      merged = await inLane(`gate-${key}`, "test", async () => {
+        commit = await base(commit);
+        // 7. Gate. A marker skips a commit that passed before.
+        step = "gate";
+        const marker = join(lockDir, `passed-${key}-${id}`);
+        let passedBefore = false;
+        try { passedBefore = readFileSync(marker, "utf8").trim() === commit; } catch {}
+        if (passedBefore) await progress(`Gate passes (${commit.slice(0, 7)} passed before)`);
+        else {
+          const env = { PATH: [node, "/usr/local/bin", "/usr/bin", "/bin"].filter(Boolean).join(":"), HOME: process.env.HOME ?? "/root", CI: "1", LANG: "C.UTF-8" };
           const started = Date.now();
           for (const name of ["build", "test"]) {
             const script = manifest.release[name];
             if (typeof script === "string" && script.trim()) need(await exec("bash", ["-c", script], { cwd: root, env, timeoutMs: gateMs }), `release.${name}`);
           }
-          writeFileSync(marker, `${commit}\n`, { mode: 0o600 });
-          return Math.round((Date.now() - started) / 1000);
-        });
-        await progress(`Gate passes (${seconds} s)`);
-      }
-      // The gate tested this commit. A commit made since then was not tested, and the clean up would delete it.
-      if (await head() !== commit) throw failure("the branch got a new commit while the gate ran: run ship again");
+          // Remove, then create: the marker never follows a link.
+          rmSync(marker, { force: true });
+          writeFileSync(marker, `${commit}\n`, { flag: "wx", mode: 0o600 });
+          await progress(`Gate passes (${Math.round((Date.now() - started) / 1000)} s)`);
+        }
+        // The gate tested this commit. A commit made since then was not tested, and the clean up would delete it.
+        if (await head() !== commit) throw failure("the branch got a new commit while the gate ran: run ship again");
 
-      // 8. The pin can close while the release waits for its lanes: a closed pin ships nothing.
-      step = "pin";
-      const now = (await api.get(`/pins/${id}`)).pin;
-      if (now?.status !== "working") throw failure(`pin #${id} is ${now?.status ?? "missing"}`);
+        // 8. The pin can close, or get a new run, while the release waits for its lanes: such a pin ships nothing.
+        step = "pin";
+        await mine();
 
-      // Push and merge. --force only for this pin's own branch, checked in step 1.
-      step = "merge";
-      await git([...CRED, "push", "-q", "--force", "origin", `${commit}:refs/heads/${branch}`]);
-      let number = pr?.state === "OPEN" ? pr.number : null;
-      if (!number) {
-        const created = await gh(["pr", "create", "-R", repo, "--head", branch, "--base", "main", `--title=${firstLine(message)}`, `--body=OnSpot pin #${id}.\n\n${summary}`]);
-        number = Number(/\/pull\/(\d+)\s*$/.exec(created.stdout)?.[1]);
-        if (!number) throw failure("gh pr create printed no PR link", created.stdout);
-      }
-      await gh(["pr", "merge", String(number), "-R", repo, "--squash", "--delete-branch"]);
-      merged = await mergeCommit(number, repo);
+        // Push and merge. --force only for this pin's own branch, checked in step 1.
+        step = "merge";
+        await git([...CRED, "push", "-q", "--force", "origin", `${commit}:refs/heads/${branch}`]);
+        let number = pr?.state === "OPEN" ? pr.number : null;
+        if (!number) {
+          const created = await gh(["pr", "create", "-R", repo, "--head", branch, "--base", "main", `--title=${firstLine(message)}`, `--body=OnSpot pin #${id}.\n\n${summary}`]);
+          number = Number(/\/pull\/(\d+)\s*$/.exec(created.stdout)?.[1]);
+          if (!number) throw failure("gh pr create printed no PR link", created.stdout);
+        }
+        await gh(["pr", "merge", String(number), "-R", repo, "--squash", "--delete-branch"]);
+        return mergeCommit(number, repo);
+      });
       await progress(`Merged ${merged.slice(0, 7)}`);
     }
 
@@ -476,9 +565,11 @@ export async function ship(input, deps) {
       return 4;
     }
 
-    // 11. Close.
+    // 11. Close, only while the pin is still this run's.
+    step = "pin";
+    await mine();
     step = "close";
-    await api.post(`/pins/${id}/resolve`, { summary, commit: merged });
+    await retried(() => api.post(`/pins/${id}/resolve`, { summary, commit: merged }), sleep);
     out(`#${id} done · ${merged.slice(0, 7)} · https://${domain}`);
 
     // 12. Clean up, best effort: it never fails the ship.
@@ -500,23 +591,28 @@ export async function ship(input, deps) {
   } catch (error) {
     if (error instanceof Busy) {
       out("The lane is busy. Run the same command again.");
+      const lane = step === "gate" ? "test" : "release";
       const waited = waitMs >= 60000 ? `${Math.round(waitMs / 60000)} min` : `${Math.round(waitMs / 1000)} s`;
-      await report(`Release stopped: the ${step === "gate" ? "test" : "release"} lane stayed busy for ${waited}${holder ? ` (pin #${holder} holds it)` : ""}`);
+      if (deps.busyAgain) await note(`The ${lane} lane stayed busy for ${waited}: the release waits one more time`);
+      else await report(`Release stopped: the ${lane} lane stayed busy for ${waited}${holder ? ` (pin #${holder} holds it)` : ""}`);
       return 3;
     }
     out(`ship stopped at ${step}: ${redact(String(error.message))}`);
     const lines = redact(String(error.output ?? "")).replace(/^\s*\n/, "").trimEnd();
     if (lines) for (const line of lines.split("\n").slice(-30)) out(line);
-    out("Fix it and run the same command again.");
-    // A pin that is not working has its owner already: no stop goes on it.
-    if (step !== "pin") await report(`Release stopped at ${step}: ${redact(firstLine(error.message))}`, lines ? lines.split("\n").slice(-10) : []);
+    if (!error.wait) out("Fix it and run the same command again.");
+    // A pin that is not working has its owner already: no stop goes on it. A pin with a new run gets the reason, but
+    // no question: the new run has it.
+    if (step !== "pin" || error.owner) {
+      await report(`Release stopped at ${step}: ${redact(firstLine(error.message))}`, lines ? lines.split("\n").slice(-10) : [], { ask: !error.owner });
+    }
     return 1;
   }
 }
 
 // Hands the rest of the ship to the transient unit onspot-ship-<id>, which runs `pins ship-unit <id>`. The input goes in
 // a job file, so no text of the session is on a command line (systemd-run expands $ in one) or in the process list.
-async function startUnit({ id, input, exec, lockDir, queue }) {
+async function startUnit({ id, input, exec, lockDir, queue, out }) {
   const job = join(lockDir, `ship-${id}.json`);
   rmSync(job, { force: true });
   writeFileSync(job, JSON.stringify(input), { flag: "wx", mode: 0o600 });
@@ -531,6 +627,11 @@ async function startUnit({ id, input, exec, lockDir, queue }) {
     "--", queue.node, queue.cli, "ship-unit", id,
   ], { cwd: "/tmp", timeoutMs: 60000 });
   if (result.code !== 0) {
+    // A client that timed out can leave a unit that systemd starts all the same: that unit needs its job file.
+    if (await unitRuns(exec, id)) {
+      out(`Note: systemd-run exited ${result.code}, but the unit ${unitName(id)} runs`);
+      return;
+    }
     rmSync(job, { force: true });
     throw failure(`systemd-run exited ${result.code}`, `${result.stdout}\n${result.stderr}`);
   }
@@ -538,17 +639,44 @@ async function startUnit({ id, input, exec, lockDir, queue }) {
 
 /**
  * The release unit (`pins ship-unit <id>`): ships the pin from the job file of `pins ship`. It waits up to 60 minutes
- * for each lane, writes each stop on the pin and removes the job file at the end. Same codes as ship().
+ * for each lane, and one more time when a lane stays busy. It writes each stop on the pin, also a stop signal
+ * (RuntimeMaxSec, systemctl stop), and removes the job file at the end. Same codes as ship(); exit(143) or exit(130)
+ * after a signal. deps.exit replaces process.exit in tests.
  */
 export async function shipUnit(id, deps) {
   const lockDir = deps.lockDir ?? (process.env.PINS_LOCK_DIR || "/run/lock/onspot");
   const job = join(lockDir, `ship-${id}.json`);
-  // A missing or broken job file stops at validate, and that stop goes on the pin.
+  const sleep = deps.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
+  // A missing or broken job file stops at validate, and that stop goes on the pin. ship() checks the folder first.
   let input = {};
-  try { input = JSON.parse(readFileSync(job, "utf8")) ?? {}; } catch {}
+  try { input = readJob(job); } catch {}
+  let stopped = null;
+  const onStop = (signal) => {
+    if (stopped) return;
+    stopped = signal;
+    for (const child of running) killGroup(child);
+    rmSync(job, { force: true });
+    const unit = unitName(id);
+    const body = `Release stopped: the release unit was stopped (${signal}). The pin stays open (unit ${unit}; log: journalctl -u ${unit}).`;
+    retried(() => deps.api.get(`/pins/${id}`), sleep).then(({ pin }) => pin, () => null)
+      .then((pin) => postStop({ api: deps.api, id, body, ask: asks(pin, input.run), sleep }))
+      .catch((error) => deps.out(`Note: the stop is not on the pin: ${redact(firstLine(error.message))}`))
+      .finally(() => (deps.exit ?? process.exit)(signal === "SIGINT" ? 130 : 143));
+  };
+  process.on("SIGINT", onStop);
+  process.on("SIGTERM", onStop);
+  const once = (busyAgain) => ship({ ...input, id }, { waitMs: UNIT_WAIT_MS, ...deps, lockDir, queue: null, unit: true, halted: () => Boolean(stopped), busyAgain });
   try {
-    return await ship({ ...input, id }, { waitMs: UNIT_WAIT_MS, ...deps, lockDir, queue: null, unit: true });
+    // A lane that stays busy for 60 minutes gets one more wait, so no new session starts only to run ship again.
+    const code = await once(true);
+    return code === 3 && !stopped ? await once(false) : code;
   } finally {
+    // After a stop the handler stays: the signal that a lane sends again must not end the process before the stop is
+    // on the pin. The handler then calls exit.
+    if (!stopped) {
+      process.off("SIGINT", onStop);
+      process.off("SIGTERM", onStop);
+    }
     rmSync(job, { force: true });
   }
 }
