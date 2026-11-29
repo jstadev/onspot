@@ -175,7 +175,7 @@ To report a problem, read [`SECURITY.md`](SECURITY.md).
 
 ```sh
 npm --prefix extension ci    # one time: the extension tests run the build
-npm test                     # server 187, runner 154, extension 91, e2e helpers 12 tests
+npm test                     # server 196, runner 156, extension 91, e2e helpers 12 tests
 node deploy/caddy.check.mjs  # the proxy rules against a real Caddy (needs the caddy binary)
 npm run harness              # the extension UI: 60 groups in Chromium and 60 in Firefox
 ```

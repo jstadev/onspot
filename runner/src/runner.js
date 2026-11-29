@@ -45,9 +45,9 @@ const runsOf = (pin) => (pin.revert ? { ...pin, attempts: Math.max(0, Number(pin
 
 /** clock supplies now(), setTimeout(fn, ms), clearTimeout(id). start/stop are async.
  *  brief({ pin, project, earlier }) builds the pin brief; shoot(pinId) takes the "before" shot.
- *  Both are optional; a config switch set to false turns each off. releasing(pinId) resolves true while the release
- *  unit of the pin runs (runner/src/release.js); without it no pin has one. */
-export function createRunner({ fetch, clock, triad, resolveProject, buildPrompt, brief, shoot, releasing = async () => false, config = {} }) {
+ *  Both are optional; a config switch set to false turns each off. releasing() resolves the set of pin ids whose
+ *  release unit runs (runner/src/release.js), one look for all pins; without it no pin has one. */
+export function createRunner({ fetch, clock, triad, resolveProject, buildPrompt, brief, shoot, releasing = async () => new Set(), config = {} }) {
   const options = { ...readConfig({}), ...config };
   // Validate injected configuration too; no alternate path bypasses the limits.
   readConfig({ PINS_PORT: options.port, MAX_RUNS: options.maxRuns,
@@ -484,9 +484,13 @@ export function createRunner({ fetch, clock, triad, resolveProject, buildPrompt,
       }
       const { status, exitCode, lastLine } = run.end;
       const ended = `The run ended without a result (${status}, exit ${exitCode ?? "null"}): ${String(lastLine ?? "").slice(0, 300)}.`;
+      // One look at the release units for every pin of this watch, after the task state: a unit that the session
+      // queued before it ended is in the list.
+      let units;
+      const unitsNow = () => (units ??= releasing());
       for (const id of [...run.pins.keys()]) {
         try {
-          if (await settle(run, id, ended) !== false) run.pins.delete(id);
+          if (await settle(run, id, ended, unitsNow) !== false) run.pins.delete(id);
         } catch (error) {
           // A failed ask (including a missing route) is retried on the next watch.
           log(`run cleanup failed triad:${run.id} pin=${id} ${errorCode(error)}`);
@@ -502,7 +506,7 @@ export function createRunner({ fetch, clock, triad, resolveProject, buildPrompt,
 
   // What an ended run owes one pin. It throws when the Pins server fails; the next watch tries again. False: the pin
   // waits for its release unit, and the next watch looks again.
-  async function settle(run, id, ended) {
+  async function settle(run, id, ended, units) {
     let pin;
     try { ({ pin } = await api(`/api/pins/${id}`)); }
     catch (error) {
@@ -510,6 +514,16 @@ export function createRunner({ fetch, clock, triad, resolveProject, buildPrompt,
       throw error;
     }
     const back = pin.status === "queued" && !pin.run;
+    const mine = pin.status === "working" && pin.run === `triad:${run.id}`;
+    // The session queued the release (`pins ship`) and ended. The release unit closes the pin, or writes on it why not;
+    // a retry now would put a second session on the pin. A pin that he sent back while the unit runs waits too: the
+    // unit stops at its pin check, and the new run starts after it. When the unit is gone, the rules below apply.
+    if ((back || mine) && (await units()).has(id)) {
+      run.releasing ??= new Set();
+      if (!run.releasing.has(id)) log(`release unit runs pin=${id}`);
+      run.releasing.add(id);
+      return false;
+    }
     if (back && sentBack(pin, run.pins.get(id))) {
       // He sent the pin back (an answer, "Not right", Reopen) while this run still ran. That is a
       // new order: the pin leaves this run and starts its own.
@@ -520,15 +534,7 @@ export function createRunner({ fetch, clock, triad, resolveProject, buildPrompt,
     // A closed or waiting pin needs nothing. A pin with another run belongs to another agent. A
     // pin that is back in the queue for any other reason (its claim never worked, or its own
     // session reopened it) gets the question: a new run for it could repeat without end.
-    if (!back && !(pin.status === "working" && pin.run === `triad:${run.id}`)) return;
-    // The session queued the release (`pins ship`) and ended. The release unit closes the pin, or writes on it why not;
-    // a retry now would put a second session on the pin. When the unit is gone, the rules below apply.
-    if (pin.status === "working" && await releasing(id)) {
-      run.releasing ??= new Set();
-      if (!run.releasing.has(id)) log(`release unit runs pin=${id}`);
-      run.releasing.add(id);
-      return false;
-    }
+    if (!back && !mine) return;
     try {
       if (run.end !== GONE && enabled && !options.disabled && pin.status === "working" && Number(runsOf(pin).attempts) < MAX_ATTEMPTS) {
         // One more run, one effort step higher. It starts at once. With auto-fix off nothing

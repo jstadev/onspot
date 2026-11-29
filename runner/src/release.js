@@ -3,12 +3,15 @@
 // that unit runs, the pin waits for it: the unit closes the pin, or writes on the pin why it did not.
 import { execFile } from "node:child_process";
 
-const RUNNING = new Set(["active", "activating", "deactivating", "reloading"]);
+// One systemctl call lists every running release unit: a watch of any number of waiting pins starts one process.
+const ARGS = ["list-units", "onspot-ship-*", "--state=active,activating,deactivating,reloading", "--plain", "--no-legend"];
+const NAME = /^\s*onspot-ship-([1-9][0-9]{0,11})\.service(?:\s|$)/;
 
-/** (pinId) => Promise<boolean>: true while the release unit of the pin runs. It rejects when systemctl fails, so a
- *  host problem never counts as "no unit" (a second session on the pin). run is execFile. */
-export const systemRelease = ({ run = execFile } = {}) => (id) => new Promise((resolve, reject) => {
-  if (!Number.isSafeInteger(id) || id < 1) { reject(new Error("Invalid pin id")); return; }
-  run("/usr/bin/systemctl", ["show", "--property=ActiveState", "--value", `onspot-ship-${id}.service`], { timeout: 10_000 },
-    (error, stdout) => (error ? reject(error) : resolve(RUNNING.has(String(stdout).trim()))));
+/** () => Promise<Set<number>>: the pin ids whose release unit runs. It rejects when systemctl fails, so a host problem
+ *  never counts as "no unit" (a second session on the pin). run is execFile. */
+export const systemRelease = ({ run = execFile } = {}) => () => new Promise((resolve, reject) => {
+  run("/usr/bin/systemctl", ARGS, { timeout: 10_000 }, (error, stdout) => {
+    if (error) { reject(error); return; }
+    resolve(new Set(String(stdout).split("\n").map((line) => Number(NAME.exec(line)?.[1])).filter(Boolean)));
+  });
 });

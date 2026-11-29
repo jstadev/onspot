@@ -81,7 +81,7 @@ child.unref();
 `;
 const FAKE_SYSTEMCTL = "#!/bin/sh\necho inactive\n";
 
-async function fixture(t) {
+async function fixture(t, { gate = "grep -q two app.txt" } = {}) {
   const root = mkdtempSync(join(tmpdir(), "pins-ship-cli-"));
   const [origin, main, wt, merger, fakes] = ["origin.git", "main", "wt", "merger", "bin"].map((name) => join(root, name));
   const store = openStore({ file: ":memory:", shotsDir: join(root, "shots") });
@@ -101,7 +101,7 @@ async function fixture(t) {
   await git(main, "config", "user.email", "test@example.com");
   mkdirSync(join(main, "deploy"));
   writeFileSync(join(main, "deploy/project.json"), JSON.stringify({
-    key: "demo", repo: "jstadev/demo", release: { build: null, test: "grep -q two app.txt" }, channels: { staging: { domains: ["demo.koglabs.com"] } },
+    key: "demo", repo: "jstadev/demo", release: { build: null, test: gate }, channels: { staging: { domains: ["demo.koglabs.com"] } },
   }));
   writeFileSync(join(main, "app.txt"), "one\ntwo\n");
   await git(main, "add", ".");
@@ -147,7 +147,7 @@ async function fixture(t) {
     child.once("close", (code) => resolve({ code, stdout, stderr }));
   });
   const pin = store.createPin({ url: "https://demo.koglabs.com/", title: "Demo", note: "Change two", targets: [{ selector: "h1", label: 'h1 "Demo"' }] });
-  return { store, pin, origin, main, wt, cli, projLog, stateFile, unitLog, unitEnd, lockDir: env.PINS_LOCK_DIR };
+  return { store, pin, origin, main, wt, cli, projLog, stateFile, unitLog, unitEnd, unitPidNow, lockDir: env.PINS_LOCK_DIR };
 }
 
 test("pins ship --wait through the CLI: commit, gate, merge, release to staging, close the pin, remove the worktree", { timeout: 90000 }, async (t) => {
@@ -238,4 +238,40 @@ test("pins ship through the CLI: a failed gate in the release unit leaves the pi
   assert.match(reply.body, new RegExp(`^Release stopped at gate: release\\.test exited 1\\. The pin stays open \\(unit onspot-ship-${id}\\.service; log: journalctl -u onspot-ship-${id}\\.service\\)\\.`));
   assert.equal(JSON.parse(readFileSync(f.stateFile, "utf8")).prs.length, 0, "no PR");
   assert.equal(readFileSync(f.projLog, "utf8"), "", "no release");
+});
+
+test("pins ship through the CLI: a release unit that gets SIGTERM writes the stop on the pin, frees the lane and removes its job file", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, { gate: "sleep 30" });
+  const id = String(f.pin.id);
+  f.store.transition(f.pin.id, "start", { agent: "claude", kind: "agent", run: "triad:1" });
+  writeFileSync(join(f.wt, "app.txt"), "one\ntwo\nthree\n");
+  const queued = await f.cli(["ship", id, "--dir", f.wt, "--summary", "Third line", "app.txt"]);
+  assert.equal(queued.code, 0, queued.stdout + queued.stderr);
+  // The unit is in its gate (it holds the test lane), as when RuntimeMaxSec or systemctl stop ends it.
+  const lock = join(f.lockDir, "gate-demo.lock");
+  for (let waited = 0; !existsSync(lock) && waited < 30000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(existsSync(lock), "the gate runs");
+  const began = Date.now();
+  process.kill(f.unitPidNow(), "SIGTERM");
+  await f.unitEnd();
+  assert.ok(Date.now() - began < 20000, "the unit ends at once, not after its 30 s gate");
+  assert.equal(f.store.getPin(f.pin.id).status, "working");
+  const replies = f.store.listReplies(f.pin.id).map((reply) => reply.body);
+  assert.deepEqual(replies, [`Release stopped: the release unit was stopped (SIGTERM). The pin stays open (unit onspot-ship-${id}.service; log: journalctl -u onspot-ship-${id}.service).`]);
+  assert.equal(existsSync(join(f.lockDir, `ship-${id}.json`)), false, "the job file is gone");
+  assert.equal(existsSync(lock), false, "the test lane is free");
+  assert.equal(JSON.parse(readFileSync(f.stateFile, "utf8")).prs.length, 0, "no PR");
+
+  // A pin that no runner run has (a manual `pins start`): the stop goes on the pin as a question, so it needs him.
+  f.store.transition(f.pin.id, "reopen", { kind: "user", author: "test" });
+  f.store.transition(f.pin.id, "start", { agent: "claude", kind: "agent" });
+  assert.equal(f.store.getPin(f.pin.id).run ?? null, null);
+  const again = await f.cli(["ship", id, "--dir", f.wt, "--summary", "Third line", "app.txt"]);
+  assert.equal(again.code, 0, again.stdout + again.stderr);
+  for (let waited = 0; !existsSync(lock) && waited < 30000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(existsSync(lock), "the second gate runs");
+  process.kill(f.unitPidNow(), "SIGTERM");
+  await f.unitEnd();
+  assert.equal(f.store.getPin(f.pin.id).status, "waiting", "Needs you");
+  assert.equal(f.store.listReplies(f.pin.id).at(-1).body, replies[0]);
 });

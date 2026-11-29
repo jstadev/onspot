@@ -63,6 +63,11 @@ session can end` and returns. The unit closes the pin, or writes on the pin why 
 for the unit before it retries or asks. `pins ship --wait` keeps the blocking call. A gate step and the release may run
 30 minutes each.
 
+2026-11-29 (review of the queued release): the release unit acts only for the run that queued it, keeps the test
+lane from the rebase to the merge, refuses a second `pins ship` that brings new work, asks him when no runner run has
+the pin, trusts only a private lock folder, tries its pin writes again, writes a stop signal on the pin and waits one
+more time for a busy lane. The runner looks at all release units with one `systemctl` call per watch.
+
 ## Parts and owners
 
 | Part | Path | What it does |
@@ -571,39 +576,65 @@ and the verdict against the "before" facts. It uploads nothing and changes no pi
 **`pins ship`** (`server/src/ship.js`) ships one pin. `--dir` is the session's
 worktree; the paths are the changed files (explicit paths only). Steps: check the input and the
 pin (`working`); read `deploy/project.json` from `origin/main` (it needs `key`, `repo`, a gate and a
-staging channel, else "ship by hand"); commit the paths; rebase on `origin/main` when main moved;
-run the gate (`release.build`, then `release.test`, each at most 30 minutes) one time; stop when the
-branch got a new commit while the gate ran; stop when the pin is not `working` any more; push the
-gated commit; create and squash-merge the PR; `proj release <key> staging` (at most 30 minutes);
-take the "after" shot and judge the element; `resolve` the pin with the merge commit; remove the
-worktree. It posts the progress steps "Gate passes", "Merged <sha>", "Live on staging <version>" and
+staging channel, else "ship by hand"); commit the paths; then, in the test lane, rebase on `origin/main`
+when main moved, run the gate (`release.build`, then `release.test`, each at most 30 minutes) one time,
+stop when the branch got a new commit while the gate ran, stop when the pin is not `working` any more,
+push the gated commit and create and squash-merge the PR; `proj release <key> staging` (at most 30
+minutes); take the "after" shot and judge the element; check the pin again; `resolve` the pin with the
+merge commit; remove the worktree. The test lane holds the rebase, the gate and the merge (2026-11-29): the
+next ship of the project rebases only after this merge is on main, so each gate tests what its merge puts
+on main. It posts the progress steps "Gate passes", "Merged <sha>", "Live on staging <version>" and
 "Live check: <verdict>" (the deploy proof, 2026-11-29) itself.
 
 - **Queue** (the default since 2026-11-29). The call does the steps up to the rebase. Then it writes
-  the job file `<PINS_LOCK_DIR>/ship-<id>.json` (mode 0600: `dir`, `summary`, `message`, `paths`) and
+  the job file `<PINS_LOCK_DIR>/ship-<id>.json` (mode 0600: `dir`, `summary`, `message`, `paths`, and
+  `run`, the run of the pin at the queue call) and
   starts the release unit: `systemd-run --unit=onspot-ship-<id>.service --collect --quiet
-  --description=... --property=RuntimeMaxSec=14400 --working-directory=/tmp --setenv=...` (`PATH`,
+  --description=... --property=RuntimeMaxSec=18000 --working-directory=/tmp --setenv=...` (`PATH`,
   `HOME`, `PINS_PORT`, `PINS_AGENT`, `PINS_LOCK_DIR`, and `PINS_FACTS_DIR` and `PLAYWRIGHT_CORE` when
   set) `-- <node> <pins.js> ship-unit <id>`. No text of the session goes on a command line. It posts
   the step `Release queued (unit onspot-ship-<id>.service)`, prints `Queued in unit ...` and as its
   last line `queued; this session can end`, and exits 0. While the unit of the pin runs (`systemctl
   show --property=ActiveState --value` says `active`, `activating`, `deactivating` or `reloading`), a
-  new call changes no file and no git state, prints that the release is queued already and the same
-  last line, and exits 0. systemd refuses a second unit with the same name, so a pin has one unit.
+  new call changes no file and no git state. When the listed paths have no change and the run of the pin
+  is the `run` of the job file, it prints that the release is queued already and the same last line, and
+  exits 0. Else (new work, or another run) it prints `ship stopped at queue: a release of pin #<id> runs;
+  wait for its result`, no `queued` line, and exits 1. systemd refuses a second unit with the same name,
+  so a pin has one unit. When `systemd-run` fails (also after its 60 s timeout), the call looks at the
+  unit one time: if it runs, the job file stays, the call prints `Note: systemd-run exited <code>, but the
+  unit onspot-ship-<id>.service runs` and reports queued; else it removes the job file and exits 1.
 - **The release unit** (`pins ship-unit <id>`) reads the job file, runs the steps of `--wait` with a
-  wait of at most 60 minutes for each lane, and removes the job file at the end. When the release
-  ends well it resolves the pin (above). Each stop writes on the pin and leaves it open (`working`):
+  wait of at most 60 minutes for each lane, and removes the job file at the end. A lane that stays busy
+  for 60 minutes gets one more wait (the step `The <test|release> lane stayed busy for 60 min: the
+  release waits one more time`); only a second busy wait is a stop. The unit acts for the `run` of the job
+  file only: at the pin check, before the merge and before the resolve the pin must be `working` with that
+  run. When the run changed (Reopen, another `pins start`), it stops with `Release stopped at pin: pin #<id>
+  is in <run> now, not in <run> that queued this release` as a reply (no question), merges, closes and
+  removes nothing. When the release ends well it resolves the pin (above). Each stop writes on the pin and leaves it open (`working`):
   the step `Release stopped at <step>: <reason>`, `Release stopped: the <test|release> lane stayed busy
   for 60 min (pin #<n> holds it)` or `Live on staging (<sha>), but the pinned element did not change as
   the pin asks`, then an agent reply with the same text, `The pin stays open (unit
   onspot-ship-<id>.service; log: journalctl -u onspot-ship-<id>.service).` and the last 10 lines of
   the output (redacted; for the element check the verdict and the `pins done` command). A stop at the
   `pin` step (the pin is not `working`, also when it closed while the gate ran) writes nothing. The
-  runner then retries the pin or asks him (Auto-fix runner, item 10). systemd stops a unit after 4
-  hours (two lane waits, two gate steps, the release and a margin); the runner then finds the pin
-  `working` without a unit and does the same.
+  runner then retries the pin or asks him (Auto-fix runner, item 10). When the run of the pin is not a
+  runner run (`triad:<n>`; a maestro, desk or manual session), no runner looks at it: while the pin is
+  `working` in that run, the stop goes on the pin as `ask` with the same text, and the pin goes to "Needs
+  you". The resolve, the stop and each step are
+  tried 4 times after a 429 (it waits the `Retry-After`), a 5xx or no answer (2, 4, 6 s); another refusal
+  is not tried again. systemd stops a unit after 5 hours (three lane waits, two gate steps, the release and
+  a margin). A stop signal (`RuntimeMaxSec`, `systemctl stop`: SIGTERM) stops the programs of the unit,
+  frees its lane, removes the job file, merges and closes nothing more, and writes the reply (or, by the
+  same rule, the question) `Release stopped: the release unit was stopped (SIGTERM). The pin stays open
+  (unit ...; log: ...).`; the unit then exits 143. The runner then finds the pin `working` without a unit and retries or
+  asks.
+- The lock folder (`PINS_LOCK_DIR`) must be a folder (not a link) of the user that runs ship, with no
+  group or other access; else every call stops at `validate` with `the lock folder <dir> must be a folder
+  of this user with no group or other access`. The unit reads the job file only when it is a file of this
+  user and not a link, and it writes the `passed-*` marker with remove, then exclusive create.
 - **`--wait`** runs every step in the call, waits at most 4 minutes for a lane (then exit code 3) and
-  writes no stop on the pin. It is for a human at a terminal.
+  writes no stop on the pin. It is for a human at a terminal. While the release unit of the pin runs it
+  stops with `a release of pin #<id> runs; wait for its result` (exit 1).
 
 - Lanes: the gate runs inside the lock `gate-<key>` and the release inside `release-<key>` (files
   `<name>.lock` in `PINS_LOCK_DIR`, default `/run/lock/onspot`, `{ pid, pin, at }`). Sessions
@@ -1135,10 +1166,13 @@ code, writes git state or deploys. A Claude session does that, under the standin
     and `reopen`; the next run starts at once. Else such a pin gets `ask` with
     `The run ended without a result (<status>, exit <code>): <last line>. Reply to retry, or dismiss it.`
     A `gone` run never retries; its text is `(gone, exit null): Triad does not know this task`.
-    **Release unit** (2026-11-29; `runner/src/release.js`): before these rules, a pin that is `working` with
-    this run is checked with `systemctl show --property=ActiveState --value onspot-ship-<id>.service`. While
-    the unit is `active`, `activating`, `deactivating` or `reloading`, the session queued its release and the
+    **Release unit** (2026-11-29; `runner/src/release.js`): before these rules, and before the rule for a pin
+    that he sent back, a pin that is `working` with this run, or `queued` with no run, is looked up in the
+    list of running release units. One `systemctl list-units 'onspot-ship-*'
+    --state=active,activating,deactivating,reloading --plain --no-legend` per watch, after the task state,
+    serves all pins of the run. While its unit runs, the session queued its release and the
     pin waits for the unit: the runner logs `release unit runs pin=<id>` one time and looks again at each watch.
+    A pin that he sent back while the unit runs starts its new run only when the unit ended.
     A failed look is a cleanup failure (logged, tried again at the next watch) and writes nothing. When the unit
     is gone, the rules of this item apply: a pin that the unit closed needs nothing, and a pin that it left
     `working` gets the retry or the question.

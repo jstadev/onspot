@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createRunner } from "../src/runner.js";
 import { readConfig } from "../src/config.js";
+import { systemRelease } from "../src/release.js";
 import { harness, makePin, FakeClock, flush } from "./helpers.js";
 
 const starts = (h) => h.requests.filter((request) => request.path.endsWith("/start"));
@@ -648,7 +649,7 @@ test("each PINS_RUNNER_* switch set to 0 turns its part off, also with the funct
 // `pins ship` queues the release in the unit onspot-ship-<id> and the session ends (docs/protocol.md, item 10).
 test("a pin whose session queued its release waits for the release unit: no retry, no question, no slot; the unit closes it", async (t) => {
   const units = new Set();
-  const h = harness(t, { config: { maxRuns: 1 }, releasing: async (id) => units.has(id) });
+  const h = harness(t, { config: { maxRuns: 1 }, releasing: async () => new Set(units) });
   await h.start();
   h.add(1); await h.settle();
   units.add(1);
@@ -671,7 +672,7 @@ test("a pin whose session queued its release waits for the release unit: no retr
 
 test("a release unit that ended and left its pin working: the runner retries the pin once, as for any run without a result", async (t) => {
   const units = new Set([1]);
-  const h = harness(t, { releasing: async (id) => units.has(id) });
+  const h = harness(t, { releasing: async () => new Set(units) });
   await h.start();
   h.add(1); await h.settle();
   h.tasks.set("101", { status: "done", exitCode: 0, lastLine: "queued; this session can end" });
@@ -687,7 +688,7 @@ test("a release unit that ended and left its pin working: the runner retries the
 
 test("a failed look at the release unit writes nothing on the pin and is tried again on the next watch", async (t) => {
   let broken = true;
-  const h = harness(t, { releasing: async () => { if (broken) throw new Error("systemctl failed"); return false; } });
+  const h = harness(t, { releasing: async () => { if (broken) throw new Error("systemctl failed"); return new Set(); } });
   await h.start();
   h.add(1); await h.settle();
   h.tasks.set("101", { status: "done", exitCode: 0, lastLine: "queued; this session can end" });
@@ -697,4 +698,50 @@ test("a failed look at the release unit writes nothing on the pin and is tried a
   broken = false;
   await h.clock.tick(15_000);
   assert.equal(h.requests.filter((request) => request.path === "/api/pins/1/reopen").length, 1);
+});
+
+// Review 2026-11-29 (RV3), item 1: the reviewer's probe. He presses Reopen while the release unit runs.
+test("a pin that he sends back while its release unit runs starts no new run until the unit ends", async (t) => {
+  const units = new Set();
+  const h = harness(t, { releasing: async () => new Set(units) });
+  await h.start();
+  h.add(1); await h.settle();
+  units.add(1);
+  h.tasks.set("101", { status: "done", exitCode: 0, lastLine: "queued; this session can end" });
+  await h.clock.tick(15_000);
+  const pin = Object.assign(h.pins.get(1), { status: "queued", run: null, agent: null, reopens: 1, updatedAt: new Date(h.clock.now()).toISOString() });
+  h.emit("pin", { action: "updated", pin }); await h.settle();
+  await h.clock.tick(15_000); await h.settle();
+  assert.equal(h.delegates.length, 1, "no second session while the unit runs");
+  assert.equal(h.pins.get(1).status, "queued");
+  // The unit stops at its pin check and ends: the new order gets its own run.
+  units.delete(1);
+  await h.clock.tick(15_000); await h.settle();
+  assert.equal(h.delegates.length, 2);
+  assert.equal(h.pins.get(1).run, "triad:102");
+  assert.equal(h.requests.filter((request) => /\/api\/pins\/1\/(replies|ask)$/.test(request.path)).length, 0);
+});
+
+// Item 10: the process starts per watch for 30 pins that wait for their release units (the bulk run of one batch).
+test("a watch of 30 pins that wait for their release units starts one systemctl process", async (t) => {
+  const ids = Array.from({ length: 30 }, (_, i) => i + 1);
+  let starts = 0;
+  // Answers the old per-pin look (show) and the list of all units (list-units).
+  const releasing = systemRelease({ run: (file, args, options, done) => {
+    starts++;
+    done(null, args[0] === "show" ? "active\n" : ids.map((id) => `onspot-ship-${id}.service loaded active running OnSpot release of pin #${id}`).join("\n"));
+  } });
+  const h = harness(t, { bulk: { on: true, delegate: false, agents: 3 }, releasing });
+  await h.start();
+  for (const id of ids) h.add(id, undefined, { batch: 7 });
+  await h.settle();
+  assert.equal(h.delegates.length, 1, "one bulk run");
+  h.tasks.set("101", { status: "done", exitCode: 0, lastLine: "queued; this session can end" });
+  await h.clock.tick(15_000);
+  const first = starts;
+  await h.clock.tick(15_000);
+  console.log(`# systemctl starts per watch for 30 waiting pins: ${starts - first}`);
+  assert.equal(starts - first, 1);
+  assert.equal(h.logs.filter((line) => line.startsWith("release unit runs pin=")).length, 30);
+  assert.equal(h.requests.filter((request) => /\/(replies|reopen|ask)$/.test(request.path)).length, 0);
 });
